@@ -20,8 +20,9 @@ about 34 hours of agent work. This repository opens the same procedure to everyo
    A change is merged if every limit holds everywhere and the gain reproduces.
 
 There is one rule: **the physics must be correct**, and correct is defined by measurements with limits taken from
-OpenMM, not by a list of allowed methods. AGENTS.md has the limits, what has already been tried (including what
-failed), and the open problems. Ideas, work in progress and negative results go in this repository's issues.
+OpenMM, not by a list of allowed methods. AGENTS.md has the rules and the limits. [docs/ENGINE.md](docs/ENGINE.md)
+has what has already been tried (including what failed), how the code fits together and the open problems. Ideas,
+work in progress and negative results go in this repository's issues.
 
 ## Build and check
 
@@ -62,7 +63,7 @@ Every check passes on every system.
 | ApoA1 | 92,224 | 2.5 | 1,922 | 769 | 2.5e-04 | 4.5e-04 | +0.0176 / +0.0003 |
 
 Known weak points: ApoA1's energy drift at 4 fs is close to the limit and its cause is not known, and the advantage
-over OpenMM is smaller on ApoA1 than on the proteins. AGENTS.md has the details.
+over OpenMM is smaller on ApoA1 than on the proteins. docs/ENGINE.md has the details.
 
 ## Using the engine
 
@@ -89,7 +90,7 @@ engine.close()
 It supports AMBER and CHARMM force-field terms (Urey-Bradley, CMAP, impropers, NBFIX), PME on rectangular and
 triclinic boxes, generalized Born implicit solvent (HCT, OBC1, OBC2), constraints with M-SHAKE, the LangevinMiddle
 thermostat, Monte Carlo barostats, two- and three-particle virtual sites, and mixed or single precision. Only part
-of this is covered by the checks here: AMBER force fields with three-site water in rectangular boxes. AGENTS.md
+of this is covered by the checks here: AMBER force fields with three-site water in rectangular boxes. docs/ENGINE.md
 ("Open work") lists what has no test yet.
 
 ## Layout
@@ -101,7 +102,8 @@ of this is covered by the checks here: AMBER force fields with three-site water 
 | `tools/check.py` | the checks and the speed measurement |
 | `tests/` | the step-0 force test (it also builds the test Systems) and two unit tests of the mesh design |
 | `inputs/` | the five test systems and their sources |
-| `AGENTS.md` | the rule, how to work, what has been measured, open work |
+| `AGENTS.md` | the rules for contributing with a coding agent |
+| `docs/ENGINE.md` | where the engine stands, what has been measured, how it fits together, pitfalls, open work |
 
 ## License
 
