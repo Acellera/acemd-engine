@@ -25,13 +25,12 @@ import scipy.sparse.linalg as spl
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TOLERANCE = 1e-3
-APOA1 = ("amber14/protein.ff14SB.xml", "amber14/lipid17.xml", "amber14/tip3p.xml")  # OpenMM's files, as its benchmark.py
 SYSTEMS = {
     "dhfr": ("inputs/dhfr.prmtop", "inputs/dhfr.pdb"),
     "dhfr_ortho": ("inputs/dhfr_ortho.prmtop", "inputs/dhfr_ortho.pdb"),
     "tyk2": ("inputs/tyk2.prmtop", "inputs/tyk2_tip3p.pdb"),
     "bace": ("inputs/bace.prmtop", "inputs/bace.pdb"),
-    "apoa1": (APOA1, "inputs/apoa1.pdb"),
+    "apoa1": ("inputs/apoa1.prmtop", "inputs/apoa1.pdb"),
 }
 sys.path.insert(0, os.path.join(ROOT, "python"))
 
@@ -68,20 +67,14 @@ def complete_rigid_water(system, topology):
 
 
 def build(top, pdb):
-    """The System of a test (settings in the module docstring), its positions and box. top: an AMBER prmtop, or a
-    tuple of OpenMM force-field files."""
+    """The System of a test (settings in the module docstring), its positions and box, from an AMBER prmtop."""
     coords = app.PDBFile(os.path.join(ROOT, pdb))
     box = coords.topology.getPeriodicBoxVectors()
     settings = dict(nonbondedMethod=app.PME, nonbondedCutoff=9.0 * u.angstrom, switchDistance=7.5 * u.angstrom,
                     constraints=app.HBonds, rigidWater=True, flexibleConstraints=True, hydrogenMass=4.032 * u.amu)
-    if isinstance(top, (tuple, list)):
-        topology = coords.topology
-        system = app.ForceField(*top).createSystem(topology, **settings)
-    else:
-        prmtop = app.AmberPrmtopFile(os.path.join(ROOT, top), periodicBoxVectors=box)
-        topology = prmtop.topology
-        system = prmtop.createSystem(**settings)
-    complete_rigid_water(system, topology)
+    prmtop = app.AmberPrmtopFile(os.path.join(ROOT, top), periodicBoxVectors=box)
+    system = prmtop.createSystem(**settings)
+    complete_rigid_water(system, prmtop.topology)
     system.setDefaultPeriodicBoxVectors(*box)
     return system, coords.positions, box
 
