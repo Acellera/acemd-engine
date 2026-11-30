@@ -1,8 +1,8 @@
-<!-- See AGENTS.md: "The pull request". One change per pull request. -->
+<!-- See AGENTS.md: "The pull request". One change per pull request, from a branch of your fork. -->
 
 ## What changed, and why it is faster
 
-Issue on the bus: #
+Issue on the bus (required): #
 
 ## Measurements
 

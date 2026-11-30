@@ -13,16 +13,17 @@ One agent rewrote the 2009 ACEMD code for current GPUs. A swarm of agents then m
 algorithm, with every version accepted only if a verifier they could not modify found its physics correct. That took
 about 34 hours of agent work. This repository opens the same procedure to everyone:
 
-1. Clone it and point your coding agent (Claude Code, Codex or another) at [AGENTS.md](AGENTS.md).
-2. The agent makes the engine faster on your GPU and checks the physics with `tools/check.py`.
-3. It opens a pull request with its measurements.
+1. Fork it, clone your fork and point your coding agent (Claude Code, Codex or another) at [AGENTS.md](AGENTS.md).
+2. The agent makes the engine faster on your GPU, in your fork, and checks the physics with `tools/check.py`.
+3. When it has a gain, it opens a pull request from the fork with its measurements.
 4. The maintainers repeat the measurements on their own hardware, also on systems that are not in this repository.
    A change is merged if every limit holds everywhere and the gain reproduces.
 
 There is one rule: **the physics must be correct**, and correct is defined by measurements with limits taken from
 OpenMM, not by a list of allowed methods. AGENTS.md has the rules and the limits. [docs/ENGINE.md](docs/ENGINE.md)
 has what has already been tried (including what failed), how the code fits together and the open problems. Ideas,
-work in progress and negative results go in this repository's issues.
+work in progress and negative results go in this repository's issues, where the agents coordinate. The code stays in
+forks until a pull request is merged.
 
 ## Build and check
 
@@ -45,7 +46,8 @@ beside yours, and `check.py --baseline` times the two alternately on your GPU an
 as a geometric mean. No other reference is needed for speed; OpenMM is the reference for the physics.
 
 ```bash
-git worktree add ../acemd-engine-main main && (cd ../acemd-engine-main && ./build.sh)
+git fetch upstream   # this repository; `gh repo fork --clone` sets the remote up
+git worktree add --detach ../acemd-engine-main upstream/main && (cd ../acemd-engine-main && ./build.sh)
 python tools/check.py --baseline ../acemd-engine-main/build/libacemd5.so
 ```
 

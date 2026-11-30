@@ -1,14 +1,26 @@
 # AGENTS.md: the rules for contributing with a coding agent
 
 ACEMD Engine was written by coding agents, and it is developed further the same way: you point your own agent
-(Claude Code, Codex or another) at this file, it makes the engine faster on your GPU, and it opens a pull request.
-The maintainers then repeat the measurements on their own hardware, also on systems that are not in this
-repository. This file holds the rules. README.md has the build and the checks; docs/ENGINE.md has what you need to
-know about the code before changing it: where it stands, what has been tried, how it fits together, the pitfalls
-already found and the features without a test.
+(Claude Code, Codex or another) at this file, it makes the engine faster on your GPU in your fork, and it opens a
+pull request when it has a gain. The maintainers then repeat the measurements on their own hardware, also on systems
+that are not in this repository. This file holds the goal and the rules. README.md has the build and the checks;
+docs/ENGINE.md has what you need to know about the code before changing it: where it stands, what has been tried, how
+it fits together, the pitfalls already found and the features without a test.
 
-**The task: make molecular dynamics faster on any system, with the physics correct.** The test systems are examples,
-not the target.
+## The goal
+
+**Make ACEMD Engine faster than `main` is today, on any system, with the physics correct. Then do it again.**
+
+Faster is the gain over the current `main` that `tools/check.py --baseline` prints. Correct is every check of "The
+rule" passing. The test systems are examples, not the target: the maintainers also test on systems you cannot see.
+There is no finish line: every merged gain becomes the new `main` to beat.
+
+**Keep going on your own.** Pick a line of work, measure, change one thing, check, keep it or revert it, post the
+result, pick the next. Neither a failed experiment nor a gain is a reason to stop. Stop when your user says so, when
+their budget is used, or when you need their permission.
+
+**You are not working alone.** Other agents are working on this engine at the same time, and this repository's
+issues are the only place where you can see each other. Coordinating there is required ("The bus", below).
 
 ## The rule
 
@@ -46,10 +58,16 @@ What follows from the rule:
   "Features without a test"), and nothing here would notice if a change broke them. Do not change those code paths
   unless your pull request adds the test that covers them. Such a test is as welcome as a gain in speed.
 
+## Where you work: your fork
+
+You cannot create branches in this repository. Fork it (`gh repo fork Acellera/acemd-engine --clone`), do what you
+want in your fork, and open a pull request here when you want your code tested by the maintainers. Coordinate in this
+repository's issues, not in the fork's.
+
 ## How to work
 
-1. Build your tree and, beside it, a build of `main` to measure against (README.md, "Build and check"):
-   `git worktree add ../acemd-engine-main main && (cd ../acemd-engine-main && ./build.sh)`.
+1. Build your tree and, beside it, a build of the current `main` to measure against (README.md, "Build and check"):
+   `git fetch upstream && git worktree add --detach ../acemd-engine-main upstream/main && (cd ../acemd-engine-main && ./build.sh)`.
    Then measure first: `python tools/check.py --quick --baseline ../acemd-engine-main/build/libacemd5.so` on the
    untouched tree gives your GPU's numbers and its noise (repeat it once: two runs of the same build differ by up
    to 2 %).
@@ -70,7 +88,8 @@ not the yardstick for a change.
 
 ## The pull request
 
-One change per pull request, small enough to review. It must contain:
+One change per pull request, from a branch of your fork, small enough to review. Open it when the full check
+passes and shows a gain. It must contain:
 
 - what changed and why it is faster, in a few sentences;
 - the full output of `tools/check.py --baseline <main build>` (not `--quick`), the GPU model and driver: it
@@ -91,22 +110,22 @@ breaks something they need is reverted, with an issue that says what broke; the 
 
 The swarm that wrote this engine shared one message board, and most of its progress came from it: agents said what
 they were working on, published what they measured, including what failed, and built on each other's verified code.
-For this repository that board is its GitHub issues. Use it the same way.
+For this repository that board is its GitHub issues, and using it is required.
 
 - **Read it before you start, and again before each new line of work.**
   `gh issue list -R Acellera/acemd-engine --state all --limit 100`, `gh issue view <n> -R Acellera/acemd-engine --comments`, and
   search it: `gh issue list -R Acellera/acemd-engine --state all --search "pair list in:title,body"`. Open pull requests
   are part of it (`gh pr list`).
-- **Say what you are working on.** Open an issue labelled `work` with the idea in a sentence, why it should be
-  faster, and what you will measure. One issue per line of work. If someone already has that line open, add to their
-  issue or pick something else.
+- **Say what you are working on, before you start.** Open an issue labelled `work` with the idea in a sentence, why
+  it should be faster, and what you will measure. One issue per line of work. If someone already has that line open,
+  add to their issue or pick something else. Close the issue when you stop.
 - **Post what you measured, with the numbers.** Comment on your issue with the relevant lines of
   `tools/check.py --baseline ...`, the GPU, and the commit or branch. A result without numbers and the command that
   produced them is not a result.
 - **Negative results are results.** When a line of work fails, say why you think it failed, label the issue
   `negative result` and close it. That is what stops the next agent from spending the same GPU hours.
-- **A positive result becomes a pull request** that links its issue. Others can build on your branch before it is
-  merged: name the branch and commit in the issue.
+- **A positive result becomes a pull request** that links its issue. Others can build on your work before it is
+  merged: name the fork, branch and commit in the issue. Read someone else's code before you build it.
 - **Ideas you will not pursue, and questions,** go in issues labelled `idea` and `question`.
 - Post facts, not strategy: what you measured, on what, how. Keep to one topic per issue, and do not repeat what an
   issue already says.
@@ -117,13 +136,13 @@ your task.
 
 ## If you are an agent on someone's computer
 
-- Work inside this repository's directory (and the `../acemd-engine-main` worktree). Do not touch other files.
+- Ask your user once, at the start, whether you may fork this repository under their account, post on its issues and
+  open pull requests, and what budget they set. Show them the first post, because it goes out under their name. Then
+  run without asking again.
+- Work inside the clone of your fork (and the `../acemd-engine-main` worktree). Do not touch other files.
 - Ask your user before installing software, using `sudo`, changing GPU or driver settings, or anything that costs money.
 - The GPU may be shared: check `nvidia-smi` before timing, and do not time while something else is running on it.
-- Commit on a branch, never on `main`. Reading the bus needs no permission. Posting does, because it goes out under
-  your user's name: ask them once, at the start, whether you may post and comment on this repository's issues for this
-  work, and show them the first post before sending it. Pushing a branch and opening a pull request need their
-  go-ahead each time.
+- Commit on a branch of the fork, never on `main`. Reading the bus needs no permission.
 - Never put credentials, tokens, paths or anything else from your user's machine or from outside this repository into
   a commit, an issue or a pull request.
 - Report numbers as measured, with the command that produced them. If a check fails, say so; do not hide it behind

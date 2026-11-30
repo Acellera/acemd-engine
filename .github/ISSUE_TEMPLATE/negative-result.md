@@ -11,6 +11,6 @@ labels: negative result
 ```text
 ```
 
-**GPU and driver, commit or branch:**
+**GPU and driver, fork and commit or branch:**
 
 **Why it probably failed, and what would have to be different for it to work:**
