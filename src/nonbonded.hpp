@@ -39,6 +39,7 @@ struct NonbondedParams {
   float ljpmeBeta = 0.f;     // > 0: LJ-PME direct space (geometric dispersion correction; LJ not switched)
   float rfDielectric = 0.f;  // > 0 with alpha == 0: OpenMM's reaction field (CutoffPeriodic) instead of plain truncation
   bool allPairs = false;     // non-periodic system: all-pairs kernel regardless of the box
+  bool allowBlackwellTensor = false;  // allow automatic tensor lists for the rigid-water role plan
 };
 
 // ACEMD 2's nonbonded method (force/gridcell, ntnbrlist, nonbonded_nt_*):
@@ -117,7 +118,7 @@ class Nonbonded {
   std::vector<float> c6type_;          // LJ-PME geometric coefficient per LJ type
   DeviceBuffer<float> c6atom_;         // ... per atom (prmtop order)
   void set_kernel_params(cudaStream_t stream = nullptr);
-  void setup_geometry();
+  void setup_geometry(bool useTensor);
   void check_status(cudaStream_t s);
   void print_stats(cudaStream_t s);
 

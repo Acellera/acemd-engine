@@ -640,6 +640,10 @@ Simulation::Simulation(const EngineInput& in) : cfg_(in.cfg) {
                      (float)alpha};
   np.openmmSwitch = cfg_.openmmswitch;  // default: ACEMD 2's switch over the System's range (the LJ ramp below replaces either)
   np.allPairs = nonperiodic_;
+  np.allowBlackwellTensor = constraints_ && !top_.charmm && top_.vsites.empty() && !in.sys.gb &&
+                           in.restraints.empty() && in.repulsions.empty() && !cfg_.barostat &&
+                           !cfg_.deterministic && !cfg_.fastmode && !cfg_.compactlj && !cfg_.openmmswitch &&
+                           cfg_.minimize == 0 && (cfg_.timestep == 2.0 || cfg_.timestep == 4.0);
   if (!cfg_.pme) np.rfDielectric = (float)cfg_.rfDielectric;
   const bool esp = cfg_.pme && cfg_.esp;
   // The automatic BCC design is validated up to ACEMD 4's default 9 A cutoff. With a longer LJ cutoff and the LJ
