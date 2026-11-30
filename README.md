@@ -7,6 +7,12 @@ On solvated proteins of 24,000 to 70,000 atoms it runs 3.2 to 3.7 times faster t
 on the same GPU, with a force error about half that of OpenMM's default PME. The numbers are in the table below,
 and you can measure all of them on your own GPU with one command.
 
+**This code is made by agents, to be used and integrated by agents.** There is no manual: the documentation is in
+this repository, written for an agent ([AGENTS.md](AGENTS.md), [docs/ENGINE.md](docs/ENGINE.md) and the comments in
+the source). No interface is promised to stay; have your agent fit the engine into your software. What you rely on is
+not a reading of the code but the measurements of the physics, which the maintainers repeat on tests and systems
+that the contributing agents cannot see.
+
 ## The ACEMD Engine Challenge
 
 One agent rewrote the 2009 ACEMD code for current GPUs. A swarm of agents then made it faster, free to change any
