@@ -121,6 +121,7 @@ class Nonbonded {
   void setup_geometry(bool useTensor);
   void check_status(cudaStream_t s);
   void print_stats(cudaStream_t s);
+  void audit_lists(cudaStream_t s);
 
   int n_;
   bool small_ = false;
@@ -172,6 +173,10 @@ class Nonbonded {
   DeviceBuffer<unsigned int> coverPairs_;
   DeviceBuffer<int> coverSize_;
   DeviceBuffer<int> pairsSize_;     // [cell][iset]
+  DeviceBuffer<unsigned int> identityPairs_;
+  DeviceBuffer<int> identitySize_;
+  int identityChecks_ = 0;
+  bool cooperative_ = false;
 
   DeviceBuffer<int> hashCount_;  // zeroed after each reorder; only the next hash fills it
   DeviceBuffer<unsigned int> arrivalKeys_;  // temporary packed keys, for migrating atoms only

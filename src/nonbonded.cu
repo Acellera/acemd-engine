@@ -44,7 +44,7 @@ __host__ __device__ constexpr unsigned column_bit(unsigned c) { return 1u << (c 
 
 // status_[]: overflow flags, then the per-step rebuild flag and the rebuild counter
 enum Status {
-  kCellOverflow = 0, kIsetOverflow = 1, kPairOverflow = 2, kNonFinite = 3, kRebuild = 4, kBuilds = 5, kCoverMismatch = 6, kRefillMismatch = 7, kNumStatus = 8
+  kCellOverflow = 0, kIsetOverflow = 1, kPairOverflow = 2, kNonFinite = 3, kRebuild = 4, kBuilds = 5, kCoverMismatch = 6, kRefillMismatch = 7, kIdentityMismatch = 8, kIdentityChecks = 9, kNumStatus = 10
 };
 
 __device__ __forceinline__ float3 add3(float4 p, float4 s) { return make_float3(p.x + s.x, p.y + s.y, p.z + s.z); }
@@ -520,8 +520,8 @@ __device__ __forceinline__ unsigned pack_tensor_signs(float4 d) {
   return (__float_as_uint(d.x)>>31) | ((__float_as_uint(d.y)&0x80000000u)>>30) |
          ((__float_as_uint(d.z)&0x80000000u)>>23) | ((__float_as_uint(d.w)&0x80000000u)>>22);
 }
-__device__ __forceinline__ unsigned tensor_masks(const unsigned *mat,const unsigned *b,int lane) {
-  const unsigned a0=mat[lane], a1=mat[lane+32], a2=mat[lane+64], a3=mat[lane+96];
+__device__ __forceinline__ unsigned tensor_masks(unsigned a0,unsigned a1,unsigned a2,unsigned a3,
+                                                 const unsigned *b,int lane) {
   unsigned bits=0;
 #pragma unroll
   for(int group=0;group<4;++group) {
@@ -537,6 +537,10 @@ __device__ __forceinline__ unsigned tensor_masks(const unsigned *mat,const unsig
     bits |= tag<<(8*group);
   }
   return bits;
+}
+
+__device__ __forceinline__ unsigned tensor_masks(const unsigned* mat,const unsigned* b,int lane) {
+  return tensor_masks(mat[lane],mat[lane+32],mat[lane+64],mat[lane+96],b,lane);
 }
 
 __device__ __forceinline__ float pick_role3(float3 v, int r) {
@@ -729,7 +733,179 @@ __device__ __forceinline__ void build_cell_pairs(const StencilShared& sh,
   }
 }
 
-template<bool CheckCurrent = false, bool ShortCoulomb = false, bool Tensor=false, bool Role3=false>
+// Once the warp has read its J fragments, that same slice holds its
+// per-list hit counts. B stays live until the last J tile drains.
+struct CooperativePairStage {
+  uint4 b[kBpairsWarps][32];
+  uint4 j[kBpairsWarps][32];
+};
+static_assert(sizeof(CooperativePairStage)==2*sizeof(TensorPairStage));
+
+template<bool ShortCoulomb, bool Role3>
+__device__ __forceinline__ bool build_j_parallel(const StencilShared& sh,
+    int home, int warp, int lane, CooperativePairStage& shared,
+    const int* __restrict__ cellAtom, const int* __restrict__ cellSlot, const int* __restrict__ cellType,
+    const float4* __restrict__ cellPos, bool packType,
+    const int* __restrict__ exclStart, const int* __restrict__ excl,
+    float3 listR2, unsigned* __restrict__ bpairs, int* __restrict__ pairsSize,
+    int* status, const unsigned* __restrict__ columnFilter, const unsigned* __restrict__ homeColumn,
+    unsigned ljRows, const float4* homeCenter, const Role3List& role3) {
+#if __CUDA_ARCH__ >= 800
+  const int towerSize=sh.cum[kTower];
+  const int nS=(towerSize+31)/32;
+  // The legacy builder also keeps its own per-warp scalar fallback.
+  if (nS==0 || nS>kBpairsWarps) return false;
+
+  const float4 o=homeCenter[home];
+  const auto padded=[](float r2) { return r2 + .0272f*sqrtf(r2) + .04f; };
+  const float tensorL=padded(listR2.z);
+  float tensorM=0.f,tensorE=0.f,linear=0.f;
+  unsigned delta=0;
+  if constexpr (!Role3) {
+    tensorM=ShortCoulomb?padded(listR2.y):tensorL;
+    tensorE=ShortCoulomb?padded(listR2.x):tensorL;
+    linear=tensorM-tensorE;
+    delta=__half_as_ushort(__float2half_rd((tensorM-tensorL)+linear));
+  }
+
+  const int ii=warp*32+lane;
+  float3 pi{};
+  bool ljI=false;
+  int iRole=0;
+  if (ii<towerSize) {
+    const int slot=slot_of(sh,ii,0,kTower);
+    const int src=sh.cell[slot]*kCap+(ii-sh.cum[slot]);
+    pi=center_tensor(add3(cellPos[src],make_float4(sh.sx[slot],sh.sy[slot],sh.sz[slot],0.f)),o);
+    const int type=ShortCoulomb?cellType[src]:0;
+    ljI=!ShortCoulomb || lj_active(ljRows,type);
+    if constexpr (Role3) iRole=ljI ? (lj_active(role3.oxygenRows,type)?1:2):0;
+  }
+  if constexpr (Role3) {
+    shared.b[warp][lane]=pack_tensor<false>(pi,pick_role3(role3.squaredOffsets,iRole),
+                                          role3_product(role3.halfProduct,iRole));
+  } else {
+    shared.b[warp][lane]=pack_tensor<false>(pi,ljI?linear:0.f,ljI?0x3c00u:0u);
+  }
+  if (!__syncthreads_and(inside_half_domain(pi) && fmaxf(fmaxf(tensorL,tensorE),tensorM)<4000.f))
+    return false;
+
+  const int homeBegin=sh.cum[kHome], homeCount=sh.cum[kHome+1]-homeBegin;
+  const int jEnd=homeCount+sh.cum[kStencil]-towerSize;
+  const unsigned homeBit=homeColumn[home], lower=(1u<<lane)-1u;
+  // Each lane 0..15 retains the count for one list. The four warps
+  // advance these counts together, so no additional shared state is needed.
+  int posted=0;
+  for (int jTile=0;jTile<jEnd;jTile+=32*kBpairsWarps) {
+    const int jj=jTile+warp*32+lane;
+    int jphys=0,slot=0,src=0,aj=0;
+    unsigned packed=0;
+    float3 pj{};
+    bool ljJ=!ShortCoulomb;
+    int jRole=0;
+    if (jj<jEnd) {
+      jphys=jj+(jj<homeCount?homeBegin:towerSize-homeCount);
+      slot=jj<homeCount?kHome:slot_of(sh,jphys,kTower,kStencil);
+      const int rank=jphys-sh.cum[slot];
+      src=sh.cell[slot]*kCap+rank;
+      pj=center_tensor(add3(cellPos[src],make_float4(sh.sx[slot],sh.sy[slot],sh.sz[slot],0.f)),o);
+      aj=cellAtom[src];
+      const int type=(packType || ShortCoulomb)?cellType[src]:0;
+      if constexpr (ShortCoulomb) ljJ=lj_active(ljRows,type);
+      if constexpr (Role3) jRole=ljJ ? (lj_active(role3.oxygenRows,type)?1:2):0;
+      packed=((unsigned(slot)&15u)<<6)|unsigned(rank)|(unsigned(min(jphys,kStageEnd))<<10);
+      if (packType) packed|=unsigned(type)<<19;
+    }
+    if constexpr (Role3) {
+      shared.j[warp][lane]=pack_tensor<true>(pj,pick_role3(role3.squaredOffsets,jRole),
+                                            role3_product(role3.halfProduct,jRole)^0x8000u);
+    } else {
+      shared.j[warp][lane]=pack_tensor<true>(pj,ljJ?tensorM:tensorE,ljJ?delta:0u);
+    }
+    if (!__syncthreads_and(inside_half_domain(pj))) return false;
+    auto* a=reinterpret_cast<unsigned*>(shared.j[warp]);
+    const unsigned a0=a[lane],a1=a[lane+32],a2=a[lane+64],a3=a[lane+96];
+    unsigned masks[kBpairsWarps]{};
+    unsigned any=0;
+#pragma unroll
+    for (int s=0;s<kBpairsWarps;++s) if (s<nS) {
+      const auto* b=reinterpret_cast<const unsigned*>(shared.b[s]);
+      const unsigned bs[4]={b[lane],b[lane+32],b[lane+64],b[lane+96]};
+      const unsigned bits=tensor_masks(a0,a1,a2,a3,bs,lane);
+      int iHi=min(32,towerSize-s*32);
+      if (slot==kHome) iHi=min(iHi,jphys-s*32);
+      masks[s]=jj<jEnd && iHi>0 ? bits & (0xffffffffu>>(32-iHi)) : 0u;
+      any|=masks[s];
+    }
+
+    if (any && (columnFilter[src]&homeBit)) {
+      for (int e=exclStart[aj],end=exclStart[aj+1];e<end;++e) {
+        const int physical=cellSlot[excl[e]];
+        if (physical<0) continue;
+        const int cell=physical/kCap, rank=physical%kCap;
+#pragma unroll
+        for (int c=0;c<kTower;++c) if (sh.cell[c]==cell) {
+          const int flat=sh.cum[c]+rank;
+          const unsigned keep=~(1u<<(flat&31));
+#pragma unroll
+          for (int s=0;s<kBpairsWarps;++s) if ((flat>>5)==s) masks[s]&=keep;
+        }
+      }
+    }
+
+    // Prefix of the four monotonically ordered J ranges. Keep each
+    // lane's rank within its warp in four packed bytes per i tile.
+    unsigned ranks[kBpairsWarps]{};
+    __syncwarp();
+#pragma unroll
+    for (int s=0;s<kBpairsWarps;++s) {
+#pragma unroll
+      for (int q=0;q<kSub;++q) {
+        const unsigned sub=(masks[s]>>(8*q))&255u;
+        const unsigned vote=__ballot_sync(0xffffffffu,sub!=0);
+        ranks[s]|=unsigned(__popc(vote&lower))<<(8*q);
+        if (lane==s*kSub+q) a[lane]=__popc(vote);
+      }
+    }
+    __syncthreads();
+    int base=posted;
+    if (lane<kBpairsWarps*kSub) {
+#pragma unroll
+      for (int w=0;w<kBpairsWarps;++w) {
+        const int n=reinterpret_cast<const unsigned*>(shared.j[w])[lane];
+        if (w<warp) base+=n;
+        posted+=n;
+      }
+    }
+#pragma unroll
+    for (int s=0;s<kBpairsWarps;++s) {
+#pragma unroll
+      for (int q=0;q<kSub;++q) {
+        const int list=s*kSub+q;
+        const int from=__shfl_sync(0xffffffffu,base,list);
+        const unsigned sub=(masks[s]>>(8*q))&255u;
+        if (sub) {
+          const int idx=from+((ranks[s]>>(8*q))&255u);
+          if (idx<kPairs) {
+            const int r=idx&(kW-1);
+            const unsigned rot=((sub>>r)|(sub<<(kW-r)))&255u;
+            bpairs[((size_t)home*kLists+list)*kPairs+idx]=(rot<<24)|packed;
+          } else {
+            status[kPairOverflow]=1;
+          }
+        }
+      }
+    }
+    __syncthreads();  // counts can be reused as fragments in the next tile
+  }
+  const int tid=warp*32+lane;
+  if (tid<kLists) pairsSize[home*kLists+tid]=tid<kBpairsWarps*kSub?min(posted,kPairs):0;
+  return true;
+#else
+  return false;
+#endif
+}
+
+template<bool CheckCurrent = false, bool ShortCoulomb = false, bool Tensor=false, bool Role3=false, bool Coop=false>
 __global__ void __launch_bounds__(32 * kBpairsWarps)
     bpairs_kernel(int nCells, const int* __restrict__ cellOrder, const int* __restrict__ count, const int* __restrict__ cellAtom, const int* __restrict__ cellSlot,
                   const int* __restrict__ cellType, bool packType,
@@ -741,19 +917,47 @@ __global__ void __launch_bounds__(32 * kBpairsWarps)
                   const float4* homeCenter, Role3List role3) {
   if (!CheckCurrent && !status[kRebuild]) return;
   __shared__ StencilShared sh;
-  // Each warp stages the coordinates of its own group of up to 32 i atoms.
-  __shared__ float4 iposAll[kBpairsWarps][32];
+  // The cooperative and legacy builders reuse the same 4096 bytes.
+  struct LegacyStage { float4 ipos[kBpairsWarps][32]; TensorPairStage tensor; };
+  union BuildScratch {
+    typename std::conditional<Tensor,LegacyStage,float4[kBpairsWarps][32]>::type legacy;
+    typename std::conditional<Coop,CooperativePairStage,int>::type cooperative;
+  };
+  __shared__ BuildScratch scratch;
   const int lane = threadIdx.x, warp = threadIdx.y;
-  float4* ipos = iposAll[warp];
   const int home = cellOrder ? cellOrder[blockIdx.x] : blockIdx.x;
   if (warp == 0) load_stencil(sh, home, count, stencilCell, stencilShift);
   __syncthreads();
 
-  __shared__ typename std::conditional<Tensor,TensorPairStage,int>::type ts;
+  if constexpr (Coop) {
+    static_assert(Tensor && !CheckCurrent);
+    if (build_j_parallel<ShortCoulomb,Role3>(sh,home,warp,lane,scratch.cooperative,cellAtom,cellSlot,cellType,
+        cellPos,packType,exclStart,excl,listR2,bpairs,pairsSize,status,columnFilter,homeColumn,ljRows,homeCenter,role3))
+      return;
+  }
+  float4* ipos;
   uint4* mat=nullptr;
-  if constexpr (Tensor) mat=ts.mat[warp];
+  if constexpr (Tensor) {
+    ipos=scratch.legacy.ipos[warp];
+    mat=scratch.legacy.tensor.mat[warp];
+  } else ipos=scratch.legacy[warp];
   build_cell_pairs<ShortCoulomb,Tensor,Role3>(sh, home, warp, lane, ipos, cellAtom, cellSlot, cellType, cellPos,
                    packType, exclStart, excl, listR2, bpairs, pairsSize, status, columnFilter, homeColumn, ljRows,homeCenter,mat,role3);
+}
+
+// Compare only the live list words. Padding beyond a list's length is not
+// initialized by either builder and has no bearing on the force kernel.
+__global__ void check_list_identity(const int* written,const int* expected,
+                                    const unsigned* trial,const unsigned* ref,int* status) {
+  if (!status[kRebuild]) return;
+  const int list=blockIdx.x;
+  if (list==0 && threadIdx.x==0) ++status[kIdentityChecks];
+  const int n=written[list];
+  bool different=n!=expected[list];
+  if (!different)
+    for (int j=threadIdx.x;j<n;j+=blockDim.x)
+      different|=trial[(size_t)list*kPairs+j]!=ref[(size_t)list*kPairs+j];
+  if (__any_sync(0xffffffffu,different) && threadIdx.x==0) atomicExch(status+kIdentityMismatch,1);
 }
 
 // Diagnostic only: all physical-cutoff entries must occur in the retained
@@ -1138,7 +1342,7 @@ __global__ void small_pairs_kernel(int n, const float4* __restrict__ pos, const 
 }
 
 template <bool E, bool ESP, bool SWITCH, bool LJS, bool Fused = false, bool ShortCoulomb = false, bool Tensor=false, bool SharedRamp=false, bool Ext=true,
-          bool Role3=false, bool QRows=false, bool Triangle=false, bool Square=false>
+          bool Role3=false, bool QRows=false, bool Triangle=false, bool Square=false, int JMode=0>
 __global__ void __launch_bounds__(32 * kPairWarps, 8)
     pair_kernel(int nCells, const int* __restrict__ cellOrder, const int* __restrict__ count, const int* __restrict__ cellType,
                 const float4* __restrict__ cellPos, const int* __restrict__ stencilCell,
@@ -1157,7 +1361,12 @@ __global__ void __launch_bounds__(32 * kPairWarps, 8)
   struct alignas(16) PairBuildStage { float4 ipos[kPairWarps][32]; };
   static_assert(kPairWarps == kBpairsWarps && sizeof(ForceStage) >= sizeof(PairBuildStage));
   struct TensorBuildStage { PairBuildStage p; TensorPairStage t; };
-  union Scratch { ForceStage f; PairBuildStage b; typename std::conditional<Tensor,TensorBuildStage,int>::type tb; };
+  union Scratch {
+    ForceStage f;
+    PairBuildStage b;
+    typename std::conditional<Tensor,TensorBuildStage,int>::type tb;
+    typename std::conditional<JMode==1,CooperativePairStage,int>::type cooperative;
+  };
   __shared__ Scratch ss;
   int* fx = ss.f.fx;
   int* fy = ss.f.fy;
@@ -1175,7 +1384,14 @@ __global__ void __launch_bounds__(32 * kPairWarps, 8)
       float4* ip=ss.b.ipos[warp];
       uint4* mat=nullptr;
       if constexpr (Tensor) { ip=ss.tb.p.ipos[warp]; mat=ss.tb.t.mat[warp]; }
-      build_cell_pairs<ShortCoulomb,Tensor,Role3>(sh, home, warp, lane, ip, cellAtom, build.cellSlot, cellType, build.anchor,
+      bool built=false;
+      if constexpr (JMode==1) {
+        static_assert(Tensor);
+        built=build_j_parallel<ShortCoulomb,Role3>(sh,home,warp,lane,ss.cooperative,cellAtom,build.cellSlot,cellType,
+            build.anchor,LJS,build.exclStart,build.excl,build.listR2,bpairs,pairsSize,build.status,build.columnFilter,
+            build.homeColumn,build.ljRows,build.homeCenter,build.role3);
+      }
+      if (!built) build_cell_pairs<ShortCoulomb,Tensor,Role3>(sh, home, warp, lane, ip, cellAtom, build.cellSlot, cellType, build.anchor,
                        LJS, build.exclStart, build.excl,
                        build.listR2, bpairs, pairsSize, build.status, build.columnFilter, build.homeColumn,
                        build.ljRows,build.homeCenter,mat,build.role3);
@@ -1368,6 +1584,16 @@ auto shared_force_kernel(bool fused, bool tensor, bool shortQ, bool ramp, bool r
   return !fused ? PKF(false,false,false,false,false,false,false) :
          tensor ? PKF(true,false,true,false,false,false,false) : PKF(true,false,false,false,false,false,false);
 #undef PKF
+}
+
+// Keep the force formula and Coulomb-only fast path of the original fused kernel.
+template<bool Triangle>
+auto cooperative_force_kernel(bool role3,bool qRows,bool square) {
+#define JPK(Role,QRows,Square) pair_kernel<false,true,true,true,true,true,true,false,false,Role,QRows,Triangle,Square,1>
+  if (!role3) return JPK(false,false,false);
+  if (!qRows) return JPK(true,false,false);
+  return square ? JPK(true,true,true) : JPK(true,true,false);
+#undef JPK
 }
 
 }  // namespace
@@ -1819,6 +2045,15 @@ Nonbonded::Nonbonded(const Topology& top, const NonbondedParams& p, const Box& b
     else if (tryAuto3 && role3_.oxygenRows && homeCenter_.size() && !std::getenv("ACEMD_NO_FUSE_REBUILD")) roleSort_=2;
     if (roleSort_) log_printf("# Alternating LJ-role cell ordering and direct evaluation mode %d\n",roleSort_);
   }
+  const char* cooperative=std::getenv("ACEMD_NB_JPAR");
+  if (cooperative && std::strcmp(cooperative,"0")!=0 && std::strcmp(cooperative,"1")!=0)
+    fail("ACEMD_NB_JPAR must be 0 or 1");
+  cooperative_ = (!cooperative || std::strcmp(cooperative,"0")!=0) &&
+                 ccMajor==8 && ccMinor==9 && homeCenter_.size() && shortCoulomb_ &&
+                 p_.esp && p_.esp->bcc && p_.switching && p_.allowBlackwellTensor &&
+                 !p_.openmmSwitch && !p_.sharedRamp && p_.ljpmeBeta==0.f &&
+                 nTypes_<=kMaxSharedTypes && !std::getenv("ACEMD_NO_FUSE_REBUILD");
+  if (cooperative_) log_printf("# J-parallel bpairs mode 1\n");
   const char* triangleMode=std::getenv("ACEMD_TRIANGLE_LJ");
   if ((!triangleMode || std::strcmp(triangleMode,"0")!=0) &&
       nTypes_<=kMaxSharedTypes && p_.esp && p_.switching) {
@@ -1873,6 +2108,10 @@ Nonbonded::Nonbonded(const Topology& top, const NonbondedParams& p, const Box& b
     coverPairs_.resize(bpairs_.size());
     coverSize_.resize(pairsSize_.size());
   }
+  if (std::getenv("ACEMD_NB_CHECK_LIST_IDENTITY")) {
+    identityPairs_.resize(bpairs_.size());
+    identitySize_.resize(pairsSize_.size());
+  }
   hashCount_.resize(nCells_);
   hashCount_.zero();
   if ((unsigned)n_ <= kSortAtomMask) {
@@ -1903,6 +2142,11 @@ void Nonbonded::check_status(cudaStream_t s) {
   if (st[kNonFinite]) fail("non-finite atom positions (the simulation has become unstable)");
   if (st[kRefillMismatch]) fail("NB check: inconsistent rebuilt cell state");
   if (st[kCoverMismatch]) fail("NB check: current cutoff pair missing from anchored list");
+  if (st[kIdentityMismatch]) fail("NB check: pair-list order, size or packed word differs from the original builder");
+  if (identitySize_.size() && st[kIdentityChecks]>identityChecks_) {
+    identityChecks_=st[kIdentityChecks];
+    log_printf("# NB identity: %d builds match the original list sizes and all live words\n",identityChecks_);
+  }
   builds_ = st[kBuilds];
 }
 
@@ -1932,17 +2176,37 @@ void Nonbonded::print_stats(cudaStream_t s) {
               100.0 * bits / ((double)kW * entries), (double)entries / atoms, (double)kW * entries / atoms);
 }
 
+static auto original_list_builder(bool shortQ,bool tensor,bool role3) {
+  if (role3) return tensor ? bpairs_kernel<false,true,true,true> : bpairs_kernel<false,true,false,true>;
+  if (tensor) return shortQ ? bpairs_kernel<false,true,true> : bpairs_kernel<false,false,true>;
+  return shortQ ? bpairs_kernel<false,true> : bpairs_kernel<false,false>;
+}
+
+void Nonbonded::audit_lists(cudaStream_t s) {
+  if (!identitySize_.size()) return;
+  auto ref=original_list_builder(shortCoulomb_,homeCenter_.size(),role3_.oxygenRows);
+  ref<<<nCells_,dim3(32,kBpairsWarps),0,s>>>(
+      nCells_,cellOrder_.data(),cellCount_.data(),cellAtom_.data(),cellSlot_.data(),cellType_.data(),
+      nTypes_<=kMaxSharedTypes,cellAnchor_.size()?cellAnchor_.data():cellPos_.data(),stencilCell_.data(),stencilShift_.data(),
+      exclStart_.data(),excl_.data(),listR2_,identityPairs_.data(),identitySize_.data(),status_.data(),
+      columnFilter_.data(),homeColumn_.data(),ljRows_,homeCenter_.data(),role3_);
+  check_list_identity<<<pairsSize_.size(),32,0,s>>>(pairsSize_.data(),identitySize_.data(),
+                                                     bpairs_.data(),identityPairs_.data(),status_.data());
+  CUDA_CHECK_LAUNCH();
+}
+
 void Nonbonded::build_pairs(cudaStream_t s) {
   if (small_) return;
   const float4* anchor = cellAnchor_.size() ? cellAnchor_.data() : cellPos_.data();
-  auto bp = shortCoulomb_ ? bpairs_kernel<false,true> : bpairs_kernel<false,false>;
-  if (homeCenter_.size()) bp=shortCoulomb_ ? bpairs_kernel<false,true,true> : bpairs_kernel<false,false,true>;
-  if (role3_.oxygenRows) bp=homeCenter_.size()?bpairs_kernel<false,true,true,true>:bpairs_kernel<false,true,false,true>;
+  auto bp=original_list_builder(shortCoulomb_,homeCenter_.size(),role3_.oxygenRows);
+  if (cooperative_) bp=role3_.oxygenRows ? bpairs_kernel<false,true,true,true,true>
+                                                : bpairs_kernel<false,true,true,false,true>;
   bp<<<nCells_, dim3(32, kBpairsWarps), 0, s>>>(
       nCells_, cellOrder_.data(), cellCount_.data(), cellAtom_.data(), cellSlot_.data(), cellType_.data(), nTypes_<=kMaxSharedTypes, anchor, stencilCell_.data(), stencilShift_.data(),
       exclStart_.data(), excl_.data(), listR2_, bpairs_.data(),
       pairsSize_.data(), status_.data(), columnFilter_.data(), homeColumn_.data(),ljRows_,homeCenter_.data(),role3_);
   CUDA_CHECK_LAUNCH();
+  audit_lists(s);
   if (cellOrder_.size() && !initialWorkOrderReady_) {
     // Run exactly once, before graph capture.  Estimate a cell's pair-loop work
     // from its initial lists, aggregate 2^3-cell tiles for spatial locality, then
@@ -2102,6 +2366,9 @@ void Nonbonded::compute(const float4* pos, float3* force, double* energy, bool w
                          : shared_force_kernel<true,false>(fuse,tensor,shortCoulomb_,p_.sharedRamp,role3,qRows,square))
                   : (ext ? shared_force_kernel<false,true>(fuse,tensor,shortCoulomb_,p_.sharedRamp,role3,qRows,square)
                          : shared_force_kernel<false,false>(fuse,tensor,shortCoulomb_,p_.sharedRamp,role3,qRows,square));
+    if (fuse && cooperative_)
+      pk=triangle ? cooperative_force_kernel<true>(role3,qRows,square)
+                  : cooperative_force_kernel<false>(role3,qRows,square);
   }
   if (!withEnergy && std::getenv("ACEMD_NB_OCC")) {
     static bool reported[2]{};
@@ -2121,6 +2388,7 @@ void Nonbonded::compute(const float4* pos, float3* force, double* energy, bool w
       nCells_, cellOrder_.data(), cellCount_.data(), cellType_.data(), cellPos_.data(), stencilCell_.data(), stencilShift_.data(),
       bpairs_.data(), pairsSize_.data(), triangle ? ljTriangle_.data() : lj_.data(), nTypes_, rc2, cellAtom_.data(), corrStart_.data(),
       corrRigid_.data(), corrAtom_.data(), corrParam_.data(), pos, box_, force, stride, energy, build);
+  if (fuse) audit_lists(s);
   if (coverPairs_.size()) {
     auto cp = shortCoulomb_ ? bpairs_kernel<true,true> : bpairs_kernel<true,false>;
     const float e2=electroCut_*electroCut_;
