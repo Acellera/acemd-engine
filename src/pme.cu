@@ -482,6 +482,7 @@ __global__ void __launch_bounds__(BLOCK, 512/BLOCK) esp_force_brick_kernel(CellV
 #include "bcc_assignment.cuh"
 #include "bcc_gather_box.cuh"
 #include "bcc_gather_box_probe.cuh"
+#include "bcc_gather_fast.cuh"
 
 // 5. PmeKSpace_compute_energy_kernel: block (k1, k2), thread k3 <= K3/2
 // espYScale > 0: ESP mesh kernel psi_0(|m| 2 pi rc / cs) in place of exp(-pi^2 m^2 / alpha^2)
@@ -790,6 +791,44 @@ bool Pme::supports_dispersion() const {
          K_[0] == 32 && K_[1] == 32 && K_[2] == 32;
 }
 
+void Pme::prepare_gather(const CellView& cv, const Box& box) {
+  if (!bcc_ || !bccSI_ || espP_!=4 || SPREAD_BRICK!=2 || K_!=std::array<int,3>{32,32,32} ||
+      std::getenv("ACEMD_BCC_GATHER") || std::getenv("ACEMD_BCC_GATHER_BOX") || bccGatherProbe_ ||
+      std::getenv("ACEMD_NO_CACHED_GATHER")) return;
+  float3 gs, margin;
+  // Extend shared-memory gather to the geometries for which the
+  // original 10-point shared tile cannot cover the assignment.
+  if (spread_geometry(cv,box,make_int3(32,32,32),4,gs,margin)<=10) return;
+
+  std::vector<GatherCandidate> plans;
+  add_gather_candidate<1,1,1>(plans,cv,margin);
+  add_gather_candidate<1,1,2>(plans,cv,margin);
+  add_gather_candidate<1,2,2>(plans,cv,margin);
+  add_gather_candidate<2,1,2>(plans,cv,margin);
+  add_gather_candidate<2,2,2>(plans,cv,margin);
+  add_gather_candidate<3,2,2>(plans,cv,margin);
+  add_gather_candidate<2,3,2>(plans,cv,margin);
+
+  int device, sms;
+  CUDA_CHECK(cudaGetDevice(&device));
+  CUDA_CHECK(cudaDeviceGetAttribute(&sms,cudaDevAttrMultiProcessorCount,device));
+  const GatherCandidate* best=nullptr;
+  double score=0.;
+  for (const auto& plan:plans) {
+    int capacity;
+    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&capacity,plan.kernel,256,plan.shared_bytes()));
+    if (!capacity) continue;
+    const double cost=gather_cost(plan,sms,capacity);
+    if (!best || cost<score) { best=&plan; score=cost; }
+  }
+  if (!best) return;
+  fastGatherKernel_=best->kernel;
+  fastGatherExtent_=best->tile.extent;
+  fastGatherGrid_=make_int3(best->grid.x,best->grid.y,best->grid.z);
+  log_printf("# BCC cached gather: brick %d %d %d tile %d %d %d, 256 threads\n",
+             best->brick.x,best->brick.y,best->brick.z,fastGatherExtent_.x,fastGatherExtent_.y,fastGatherExtent_.z);
+}
+
 __global__ void scale_copy_kernel(int n, float* dst, const float* __restrict__ src, float f) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) dst[i] = src[i] * f;
@@ -991,6 +1030,17 @@ void Pme::finish(const CellView& cv, const Box& box, float3* force, bool withFor
       float* q=qarr_.data();const int n=K.x*K.y*dim3_;const float scal=0.5f*forceScale;
       if(bccSI_) {
         if(K.x!=32 || K.y!=32 || K.z!=32 || SPREAD_BRICK!=2) fail("exact-moment BCC requires the 32-cubed two-cell gather");
+        if (fastGatherKernel_) {
+          CellView cells=cv;
+          float3 scale=gs, bound=margin;
+          GatherTile tile=gather_tile(fastGatherExtent_);
+          float factor=scal;
+          void* args[]={&cells,&scale,&bound,&tile,&q,&factor,&force,&n_};
+          const dim3 blocks(fastGatherGrid_.x,fastGatherGrid_.y,fastGatherGrid_.z);
+          CUDA_CHECK(cudaLaunchKernel(fastGatherKernel_,blocks,dim3(256),args,
+                                      2u*tile.rows*tile.pitch*sizeof(float),s));
+          return;
+        }
         if(espP_==4 && espTile_<=10 && bccGatherProbe_) {
           cudaStreamCaptureStatus status;
           CUDA_CHECK(cudaStreamIsCapturing(s,&status));

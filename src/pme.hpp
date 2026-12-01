@@ -39,6 +39,7 @@ class Pme {
   // For two mutually exclusive scatter launches using one precleared grid.
   // The caller must join both submissions before finish_spread().
   bool supports_guarded_spread(const CellView& cv, const Box& box) const;
+  void prepare_gather(const CellView& cv, const Box& box);
   void guarded_spread(const CellView& cv, const Box& box, cudaStream_t s, const int* rebuild, bool onRebuild);
   void finish_spread(const CellView& cv, const Box& box, float3* force, cudaStream_t s);
   bool needs_grid_clear() const { return espP_ > 0; }
@@ -76,6 +77,8 @@ class Pme {
   int bccFFT_ = 0, bccSpread_ = 2, bccGather_ = 3;
   int bccGatherBox_ = 0;
   bool bccGatherProbe_ = false;
+  const void* fastGatherKernel_ = nullptr;
+  int3 fastGatherExtent_{}, fastGatherGrid_{};
   int espP_ = 0;            // ESP prolate mesh window of P points (0 = B-splines)
   int espTile_ = 0;         // edge of the spreading tile
   int espBrick_ = 2;        // cells per spreading block edge (ACEMD_ESP_BRICK)

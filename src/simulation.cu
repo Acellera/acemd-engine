@@ -837,6 +837,8 @@ Simulation::Simulation(const EngineInput& in) : cfg_(in.cfg) {
     for (int d = 0; d < 3; ++d)
       if (K[d] <= 0) K[d] = pme_grid_size(boxDims_[d], cfg_.pmegridspacing);
     pme_ = std::make_unique<Pme>(top_.charge, K, alpha, boxDims_, esp ? &esp_ : nullptr);
+    if (np.allowBlackwellTensor && !cfg_.ljpme && !nonbonded_->small())
+      pme_->prepare_gather(nonbonded_->cells(), box_);
   }
   if (cfg_.ljpme) {
     std::vector<float> c(n_);
