@@ -1703,14 +1703,14 @@ Nonbonded::Nonbonded(const Topology& top, const NonbondedParams& p, const Box& b
   const char* roleSortOption = std::getenv("ACEMD_NB_ROLE_SORT");
   // On SM 12.0, use tensor lists only with the automatic three-role plan. Its
   // Coulomb-only rows and shorter LJ lists save work in the force kernel.
-  const bool tensorForWaterRoles = !tensorOption && ccMajor == 12 && ccMinor == 0 && p_.allowBlackwellTensor &&
-                                   cellMorton_ && !roleOpt && !role3Opt && !roleSortOption &&
-                                   !std::getenv("ACEMD_NO_FUSE_REBUILD");
+  const bool automaticRoleRows = p_.allowAutomaticWaterRoles && cellMorton_ &&
+                                 !roleOpt && !role3Opt && !roleSortOption && !std::getenv("ACEMD_NO_FUSE_REBUILD");
+  const bool tensorForWaterRoles = !tensorOption && ccMajor == 12 && ccMinor == 0 && automaticRoleRows;
   // Enable the measured policy only for rigid solvent with LJ-inactive H and
   // the tensorized short-Coulomb/BCC path. Nothing here is used to justify
   // coverage: the geometry and displacement certificates below do that.
   const bool roleSupported=shortCoulomb_ && nTypes_<=kMaxSharedTypes;
-  bool autoRole=false;
+  bool autoRole=false, autoRole3=false;
   if (!roleOpt && !explicitRole3 && !std::getenv("ACEMD_NB_AHEAD") && roleSupported && p_.switching &&
       (tensor || tensorForWaterRoles) &&
       p_.esp && p_.esp->bcc && p_.esp->P==4 && !p_.esp->bccSI.empty() && rigidBody.size()==(size_t)n_) {
@@ -1720,9 +1720,13 @@ Nonbonded::Nonbonded(const Topology& top, const NonbondedParams& p, const Box& b
       nWaterH += rigidBody[k]>=0 && top.mass[k]<5.0;  // rigid water H (water H is never repartitioned)
     }
     autoRole=nWaterH>=n_/2 && nWaterH>=.9*nInactive;
+    // Composition estimates the work saved by role sorting. Every inactive
+    // atom uses the Q travel bound, including inactive atoms outside water.
+    // The expanded policy requires the three-role plan and its fused Q rows.
+    autoRole3=autoRole || (automaticRoleRows && 4LL*nInactive>=n_ && 5LL*nWaterH>=4LL*nInactive);
   }
   bool tryAuto3 = false;
-  if (explicitRole || autoRole) {
+  if (explicitRole || autoRole3) {
     float dq=(.85f/1.5f)*skin, dl=(.5f/1.5f)*skin, aq=2.25f, al=2.25f, clip=.8f;
     char extra;
     if (explicitRole && (std::sscanf(roleOpt,"%f,%f,%f,%f,%f%c",&dq,&dl,&aq,&al,&clip,&extra)!=5 ||
@@ -1745,8 +1749,8 @@ Nonbonded::Nonbonded(const Topology& top, const NonbondedParams& p, const Box& b
     if (explicitRole && !fits)
       fail("role travel requires separate cutoffs, packable LJ types and all 3 guarded radii inside the NT stencil");
     const bool fitsMesh = fits && (explicitRole || meshTile(maxD) <= meshTile(maxDisplacement_));
-    tryAuto3 = fitsMesh && autoRole && !role3Opt;
-    if (fitsMesh && !tensorForWaterRoles) {
+    tryAuto3 = fitsMesh && autoRole3 && !role3Opt;
+    if (fitsMesh && !tensorForWaterRoles && (explicitRole || autoRole)) {
       auto sq=[](float r){return r*r;};
       roleTravel_=true;
       maxDisplacement_=maxD;
@@ -1801,6 +1805,7 @@ Nonbonded::Nonbonded(const Topology& top, const NonbondedParams& p, const Box& b
       };
       role3_ = {oRows,make_float3(split(dq),split(doo),split(da)),product(doo)|(product(da)<<16),
                 make_float3(dq,doo,da),make_float2(float(Q),float(L))};
+      keepNearPolynomial_ = tryAuto3 && !autoRole;
       roleTravel_=true;
       maxDisplacement_=std::max({dq,doo,da});
       roleSafe2_=make_float3(float(sq(dq-margin)),float(sq(da-margin)),float(sq(doo-margin)));
@@ -2096,7 +2101,7 @@ void Nonbonded::compute(const float4* pos, float3* force, double* energy, bool w
     // Composed near split: only on the measured route (fused tensor lists, role-three plan with Coulomb-only rows);
     // energy, minimizer and other routes keep the exact polynomial.
     const static bool squareForce = []{const char* v=std::getenv("ACEMD_NB_COMPOSED_FORCE"); return !v || std::atoi(v)!=0;}();
-    const bool square=qRows && shortCoulomb_ && p_.esp->bccNearSquare.size()==4 && squareForce;
+    const bool square=qRows && shortCoulomb_ && p_.esp->bccNearSquare.size()==4 && squareForce && !keepNearPolynomial_;
     if (triangle) ljBytes=sizeof(float2)*ljTriangle_.size();
     pk = triangle ? (ext ? shared_force_kernel<true,true>(fuse,tensor,shortCoulomb_,p_.sharedRamp,role3,qRows,square)
                          : shared_force_kernel<true,false>(fuse,tensor,shortCoulomb_,p_.sharedRamp,role3,qRows,square))

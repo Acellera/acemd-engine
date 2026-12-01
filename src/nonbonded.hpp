@@ -39,7 +39,7 @@ struct NonbondedParams {
   float ljpmeBeta = 0.f;     // > 0: LJ-PME direct space (geometric dispersion correction; LJ not switched)
   float rfDielectric = 0.f;  // > 0 with alpha == 0: OpenMM's reaction field (CutoffPeriodic) instead of plain truncation
   bool allPairs = false;     // non-periodic system: all-pairs kernel regardless of the box
-  bool allowBlackwellTensor = false;  // allow automatic tensor lists for the rigid-water role plan
+  bool allowAutomaticWaterRoles = false;  // validated inputs for the expanded automatic plan
 };
 
 // ACEMD 2's nonbonded method (force/gridcell, ntnbrlist, nonbonded_nt_*):
@@ -156,6 +156,7 @@ class Nonbonded {
   float maxDisplacement_{};        // bound for any atom, including mesh brick guards
   float3 listR2_{};                // inactive/inactive, mixed, active/active squared list limits
   bool roleTravel_ = false;
+  bool keepNearPolynomial_ = false;
   float3 roleSafe2_{}, roleClip_{}, roleAhead_{};
   Role3List role3_{};
   DeviceBuffer<float4> cellAnchor_;  // wrapped reference geometry, never used for forces
