@@ -83,7 +83,9 @@ c++ -std=c++17 -O3 -Isrc tests/test_bcc_ortho.cpp src/{prolate,bcc_ortho}.cpp -o
   edges up to 113 A; LJ-PME's dispersion on the same mesh by `bcc_design.cpp`), prolate ESP (`pme.cu` +
   `prolate.cpp`), B-spline PME (`disp_pme.cu`, also for triclinic and small boxes). Nonbonded: NT cell lists with
   fused list rebuilds, LJ-role travel classes, Coulomb-only rows and a triangular LJ table (`nonbonded.cu`),
-  all-pairs kernel for small, triclinic and non-periodic systems.
+  all-pairs kernel for small or non-periodic systems. Eligible reduced triclinic boxes use NT cells sized by
+  reciprocal-plane spacing, with fractional hashing and Cartesian stencil shifts. Their reciprocal forces still
+  come from B-spline PME on atom positions.
 - Precision: positions are float (+ float low words in mixed precision), forces float, energies double.
 - The defaults: force-budget BCC cutoff with the composed near split, CHARMM's LJ switching function
   (`ACEMD_OPENMM_SWITCH=1`: OpenMM's), no LJ ramp, M-SHAKE water. `fastmode` (a run setting, off by default) adds
@@ -112,13 +114,14 @@ c++ -std=c++17 -O3 -Isrc tests/test_bcc_ortho.cpp src/{prolate,bcc_ortho}.cpp -o
 ## Open work
 
 **Features without a test here.** The checks cover AMBER force fields with three-site water in rectangular boxes of
-62 to 109 A, PME with a 9 A cutoff, Langevin NVT and NVE at 4 and 2 fs, in mixed and single precision. The engine
+62 to 109 A, PME with a 9 A cutoff, Langevin NVT and NVE at 4 and 2 fs, in mixed and single precision.
+`tests/test_triclinic.py` checks initial forces and energy in a reduced triclinic box. The engine
 also implements what follows, and nothing in this repository would notice if a change broke it. A pull request that
 adds such a test (a measurement against OpenMM with a limit, as in `tools/check.py`) is as welcome as one that adds
 speed, and until a feature has a test, leave its code path as it is:
 
 - CHARMM terms: Urey-Bradley, CMAP, harmonic impropers, NBFIX (tabulated LJ);
-- triclinic boxes, small boxes and non-periodic systems (the all-pairs kernel, B-spline PME);
+- triclinic trajectories, small boxes and non-periodic systems;
 - boxes outside the two-mesh scheme (longer than 113 A, elongated), cutoffs other than 9 A;
 - the Monte Carlo barostats (isotropic, anisotropic, membrane);
 - implicit solvent (HCT, OBC1, OBC2);

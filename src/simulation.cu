@@ -617,11 +617,15 @@ Simulation::Simulation(const EngineInput& in) : cfg_(in.cfg) {
   double alpha = cfg_.pme ? ewald_coefficient(cfg_.cutoff, cfg_.pmetolerance) : 0.0;
   // Small boxes (fewer than 5 cells of half the pair-list distance per axis): all-pairs direct space and an
   // ordinary B-spline PME chosen as OpenMM does (tolerance 5e-4, order 5), instead of the cell list and BCC mesh
-  smallBox_ = nonperiodic_ || !Nonbonded::fits_cell_grid(box_, (float)cfg_.pairlistdist, 0.f);
-  bmeshOpenmm_ = smallBox_ || (cfg_.openmmPme && cfg_.pme);
+  const bool allPairs = nonperiodic_ || (box_.tri &&
+      (cfg_.deterministic || top_.charmm || !top_.vsites.empty() || in.sys.gb || std::getenv("ACEMD_ALL_PAIRS")));
+  smallBox_ = allPairs || !Nonbonded::fits_cell_grid(box_, (float)cfg_.pairlistdist, 0.f);
+  // Triclinic reciprocal PME uses atom positions in DispPme, independent of the direct-space layout.
+  bmeshOpenmm_ = box_.tri || smallBox_ || (cfg_.openmmPme && cfg_.pme);
   if (bmeshOpenmm_) {
     if (cfg_.ljpme) fail(smallBox_ ? "LJ-PME is not supported for boxes this small" : "pmemode openmm does not support LJ-PME");
-    if (!smallBox_) log_printf("# pmemode openmm: Gaussian Ewald split and B-spline PME as OpenMM (tolerance 5e-4, order 5)\n");
+    if (!smallBox_ && !box_.tri)
+      log_printf("# pmemode openmm: Gaussian Ewald split and B-spline PME as OpenMM (tolerance 5e-4, order 5)\n");
     cfg_.esp = false;
     cfg_.bccmesh = false;
     if (cfg_.pme) alpha = systemPmeAlpha_ > 0 ? systemPmeAlpha_ : std::sqrt(-std::log(2.0 * systemPmeTolerance_)) / cfg_.cutoff;
@@ -639,7 +643,7 @@ Simulation::Simulation(const EngineInput& in) : cfg_(in.cfg) {
   NonbondedParams np{(float)cfg_.cutoff, (float)cfg_.pairlistdist, cfg_.switching, (float)cfg_.switchdist,
                      (float)alpha};
   np.openmmSwitch = cfg_.openmmswitch;  // default: ACEMD 2's switch over the System's range (the LJ ramp below replaces either)
-  np.allPairs = nonperiodic_;
+  np.allPairs = allPairs;
   np.allowBlackwellTensor = constraints_ && !top_.charmm && top_.vsites.empty() && !in.sys.gb &&
                            in.restraints.empty() && in.repulsions.empty() && !cfg_.barostat &&
                            !cfg_.deterministic && !cfg_.fastmode && !cfg_.compactlj && !cfg_.openmmswitch &&
