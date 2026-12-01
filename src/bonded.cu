@@ -17,7 +17,7 @@ constexpr int kThreads = 128;
 // to ~70 slots that summation was a long serial chain of loads (measured: most of the Langevin
 // kernel's time).
 // n < 0: deterministic mode, `combined` is the 64-bit fixed-point buffer of -n atoms
-__device__ __forceinline__ void put(float3* combined, int n, int, int atom, float3 F) {
+__device__ __forceinline__ void put(float3* combined, int n, int atom, float3 F) {
   if (n < 0) {
     unsigned long long* q = reinterpret_cast<unsigned long long*>(combined);
     n = -n;
@@ -32,34 +32,63 @@ __device__ __forceinline__ void put(float3* combined, int n, int, int atom, floa
   atomicAdd(p+2*n+atom, F.z);
 }
 
-__device__ __forceinline__ float bond_term(int t, const int2* __restrict__ atoms, const int2* __restrict__ slots,
+template<bool MayUseFixedPoint>
+__device__ __forceinline__ void put_term(float3* combined, int n, int first, int atom, float3 F) {
+  if constexpr (MayUseFixedPoint) {
+    put(combined, n, atom, F);
+  } else {
+    // All participating lanes with this atom contribute before one lane writes.
+    const unsigned peers = __match_any_sync(__activemask(), atom);
+    if (peers & (peers - 1)) {
+      const int leader = __ffs(peers) - 1;
+      float3 sum = make_float3(0.f, 0.f, 0.f);
+      for (unsigned lanes = peers; lanes; lanes &= lanes - 1) {
+        const int lane = __ffs(lanes) - 1;
+        sum.x += __shfl_sync(peers, F.x, lane);
+        sum.y += __shfl_sync(peers, F.y, lane);
+        sum.z += __shfl_sync(peers, F.z, lane);
+      }
+      if ((threadIdx.x & 31) != leader) return;
+      F = sum;
+    }
+    float* f = reinterpret_cast<float*>(combined);
+    const int a = atom - first;
+    atomicAdd(f + a, F.x);
+    atomicAdd(f + n + a, F.y);
+    atomicAdd(f + 2 * n + a, F.z);
+  }
+}
+
+template<bool MayUseFixedPoint, bool MaybeTriclinic>
+__device__ __forceinline__ float bond_term(int t, const int2* __restrict__ atoms,
                                            const float2* __restrict__ prm, const float4* __restrict__ pos, Box box,
-                                           float3* combined, int n) {
+                                           float3* combined, int n, int first) {
   float e;
   {
-    int2 a = atoms[t], sl = slots[t];
+    int2 a = atoms[t];
     float2 p = prm[t];
-    float3 d = min_image(sub(pos[a.x], pos[a.y]), box);
+    float3 d = min_image<MaybeTriclinic>(sub(pos[a.x], pos[a.y]), box);
     float r = sqrtf(dot(d, d));
     float dr = r - p.y;
     float3 F = scale(d, -2.0f * p.x * dr / r);
-    put(combined, n, sl.x, a.x, F);
-    put(combined, n, sl.y, a.y, scale(F, -1.0f));
+    put_term<MayUseFixedPoint>(combined, n, first, a.x, F);
+    put_term<MayUseFixedPoint>(combined, n, first, a.y, scale(F, -1.0f));
     e = p.x * dr * dr;
   }
   return e;
 }
 
-__device__ __forceinline__ float angle_term(int t, const int4* __restrict__ atoms, const int4* __restrict__ slots,
+template<bool MayUseFixedPoint, bool MaybeTriclinic>
+__device__ __forceinline__ float angle_term(int t, const int4* __restrict__ atoms,
                                             const float2* __restrict__ prm, const float4* __restrict__ pos, Box box,
-                                            float3* combined, int n) {
+                                            float3* combined, int n, int first) {
   float e;
   {
-    int4 a = atoms[t], sl = slots[t];
+    int4 a = atoms[t];
     float2 p = prm[t];
     float4 pj = pos[a.y];
-    float3 rij = min_image(sub(pos[a.x], pj), box);
-    float3 rkj = min_image(sub(pos[a.z], pj), box);
+    float3 rij = min_image<MaybeTriclinic>(sub(pos[a.x], pj), box);
+    float3 rkj = min_image<MaybeTriclinic>(sub(pos[a.z], pj), box);
     float inv_ij = rsqrtf(dot(rij, rij)), inv_kj = rsqrtf(dot(rkj, rkj));
     float c = fminf(fmaxf(dot(rij, rkj) * inv_ij * inv_kj, -1.0f), 1.0f);
     float theta = acosf(c);
@@ -71,24 +100,25 @@ __device__ __forceinline__ float angle_term(int t, const int4* __restrict__ atom
     float3 Fk = make_float3(pref * (rij.x * inv_ij * inv_kj - c * rkj.x * inv_kj * inv_kj),
                             pref * (rij.y * inv_ij * inv_kj - c * rkj.y * inv_kj * inv_kj),
                             pref * (rij.z * inv_ij * inv_kj - c * rkj.z * inv_kj * inv_kj));
-    put(combined, n, sl.x, a.x, Fi);
-    put(combined, n, sl.z, a.z, Fk);
-    put(combined, n, sl.y, a.y, make_float3(-Fi.x - Fk.x, -Fi.y - Fk.y, -Fi.z - Fk.z));
+    put_term<MayUseFixedPoint>(combined, n, first, a.x, Fi);
+    put_term<MayUseFixedPoint>(combined, n, first, a.z, Fk);
+    put_term<MayUseFixedPoint>(combined, n, first, a.y, make_float3(-Fi.x - Fk.x, -Fi.y - Fk.y, -Fi.z - Fk.z));
     e = p.x * dth * dth;
   }
   return e;
 }
 
+template<bool MayUseFixedPoint, bool MaybeTriclinic>
 __device__ __forceinline__ float dihedral_term(int t, const int4* __restrict__ atoms,
-                                               const int4* __restrict__ slots, const float4* __restrict__ prm,
-                                               const int2* __restrict__ ranges, const float4* __restrict__ pos, Box box, float3* combined, int n) {
+                                               const float4* __restrict__ prm,
+                                               const int2* __restrict__ ranges, const float4* __restrict__ pos, Box box, float3* combined, int n, int first) {
   float e;
   {
-    int4 a = atoms[t], sl = slots[t];
+    int4 a = atoms[t];
     float4 pj = pos[a.y], pk = pos[a.z];
-    float3 rij = min_image(sub(pos[a.x], pj), box);
-    float3 rkj = min_image(sub(pk, pj), box);
-    float3 rkl = min_image(sub(pk, pos[a.w]), box);
+    float3 rij = min_image<MaybeTriclinic>(sub(pos[a.x], pj), box);
+    float3 rkj = min_image<MaybeTriclinic>(sub(pk, pj), box);
+    float3 rkl = min_image<MaybeTriclinic>(sub(pk, pos[a.w]), box);
     float3 mm = cross(rij, rkj), nn = cross(rkj, rkl);
     float m2 = dot(mm, mm), n2 = dot(nn, nn), kj2 = dot(rkj, rkj);
     float nrkj = sqrtf(kj2);
@@ -118,41 +148,40 @@ __device__ __forceinline__ float dihedral_term(int t, const int4* __restrict__ a
     float3 fl = scale(nn, dEdphi * nrkj / n2);
     float pr = dot(rij, rkj) / kj2, qr = dot(rkl, rkj) / kj2;
     float3 sv = make_float3(pr * fi.x - qr * fl.x, pr * fi.y - qr * fl.y, pr * fi.z - qr * fl.z);
-    put(combined, n, sl.x, a.x, fi);
-    put(combined, n, sl.y, a.y, make_float3(sv.x - fi.x, sv.y - fi.y, sv.z - fi.z));
-    put(combined, n, sl.z, a.z, make_float3(-fl.x - sv.x, -fl.y - sv.y, -fl.z - sv.z));
-    put(combined, n, sl.w, a.w, fl);
+    put_term<MayUseFixedPoint>(combined, n, first, a.x, fi);
+    put_term<MayUseFixedPoint>(combined, n, first, a.y, make_float3(sv.x - fi.x, sv.y - fi.y, sv.z - fi.z));
+    put_term<MayUseFixedPoint>(combined, n, first, a.z, make_float3(-fl.x - sv.x, -fl.y - sv.y, -fl.z - sv.z));
+    put_term<MayUseFixedPoint>(combined, n, first, a.w, fl);
   }
   return e;
 }
 
 struct Terms {
-  const int2* bondAtoms; const int2* bondSlots; const float2* bondPrm;
-  const int4* angleAtoms; const int4* angleSlots; const float2* anglePrm;
-  const int4* dihedAtoms; const int4* dihedSlots; const float4* dihedPrm; const int2* dihedRanges;
+  const int2* bondAtoms; const float2* bondPrm;
+  const int4* angleAtoms; const float2* anglePrm;
+  const int4* dihedAtoms; const float4* dihedPrm; const int2* dihedRanges;
   int nb, na, nd;
 };
 
 // All bonded terms in one launch: threads [0,nb) bonds, [nb,nb+na) angles, then dihedrals.
 // Warps are aligned to term types so each warp's energy goes to one accumulator.
-template <bool E>
-__global__ void bonded_kernel(Terms T, int angleBase, int dihedBase, int end, const float4* __restrict__ pos, Box box,
-                              float3* combined, int n, double* energy) {
+template<bool E, bool MayUseFixedPoint, bool MaybeTriclinic>
+__global__ void bonded_kernel(Terms T, int angleBase, int dihedBase, const float4* __restrict__ pos, Box box,
+                              float3* combined, int n, int first, double* energy) {
   int t = blockIdx.x * blockDim.x + threadIdx.x;
   float e = 0.0f;
   int term = kEBond;
   if (t < angleBase) {
-    if (t < T.nb) e = bond_term(t, T.bondAtoms, T.bondSlots, T.bondPrm, pos, box, combined, n);
+    if (t < T.nb) e = bond_term<MayUseFixedPoint, MaybeTriclinic>(t, T.bondAtoms, T.bondPrm, pos, box, combined, n, first);
   } else if (t < dihedBase) {
     term = kEAngle;
     int k = t - angleBase;
-    if (k < T.na) e = angle_term(k, T.angleAtoms, T.angleSlots, T.anglePrm, pos, box, combined, n);
+    if (k < T.na) e = angle_term<MayUseFixedPoint, MaybeTriclinic>(k, T.angleAtoms, T.anglePrm, pos, box, combined, n, first);
   } else {
     term = kEDihedral;
     int k = t - dihedBase;
-    if (k < T.nd) e = dihedral_term(k, T.dihedAtoms, T.dihedSlots, T.dihedPrm, T.dihedRanges, pos, box, combined, n);
+    if (k < T.nd) e = dihedral_term<MayUseFixedPoint, MaybeTriclinic>(k, T.dihedAtoms, T.dihedPrm, T.dihedRanges, pos, box, combined, n, first);
   }
-  (void)end;
   if (E) warp_add_energy(energy + term, e);
 }
 
@@ -182,10 +211,10 @@ __device__ __forceinline__ void torsion_force(const Torsion& t, float dEdphi, in
   const float3 fl = scale(t.nn, dEdphi * t.nrkj / t.n2);
   const float pr = dot(t.rij, t.rkj) / t.kj2, qr = dot(t.rkl, t.rkj) / t.kj2;
   const float3 sv = make_float3(pr * fi.x - qr * fl.x, pr * fi.y - qr * fl.y, pr * fi.z - qr * fl.z);
-  put(combined, n, 0, i, fi);
-  put(combined, n, 0, j, make_float3(sv.x - fi.x, sv.y - fi.y, sv.z - fi.z));
-  put(combined, n, 0, k, make_float3(-fl.x - sv.x, -fl.y - sv.y, -fl.z - sv.z));
-  put(combined, n, 0, l, fl);
+  put(combined, n, i, fi);
+  put(combined, n, j, make_float3(sv.x - fi.x, sv.y - fi.y, sv.z - fi.z));
+  put(combined, n, k, make_float3(-fl.x - sv.x, -fl.y - sv.y, -fl.z - sv.z));
+  put(combined, n, l, fl);
 }
 
 struct CharmmTerms {
@@ -234,8 +263,8 @@ __global__ void charmm_kernel(CharmmTerms T, int impBase, int cmapBase, int end,
       const float3 d = min_image(sub(pos[a.x], pos[a.y]), box);
       const float r = sqrtf(dot(d, d)), dr = r - p.y;
       const float3 F = scale(d, -2.0f * p.x * dr / r);
-      put(combined, n, 0, a.x, F);
-      put(combined, n, 0, a.y, scale(F, -1.0f));
+      put(combined, n, a.x, F);
+      put(combined, n, a.y, scale(F, -1.0f));
       e = p.x * dr * dr;
     }
   } else if (t < cmapBase) {
@@ -268,34 +297,34 @@ __global__ void charmm_kernel(CharmmTerms T, int impBase, int cmapBase, int end,
 
 // frc_sum_linear_iterate + frc_sum_linear_forces: each atom's bonded slots are summed, then the
 // nonbonded and (on PME steps) reciprocal forces are added.
+template<bool Compact>
 __global__ void sum_forces_kernel(ForceParts fp) {
   int a = blockIdx.x * blockDim.x + threadIdx.x;
-  if (a < fp.n) sum_force(fp, a);
+  if (a < fp.n) sum_force<Compact>(fp, a);
 }
 
 }  // namespace
 
 BondedForces::BondedForces(int natoms, const std::vector<Bond>& bonds, const std::vector<Angle>& angles,
-                           const std::vector<Dihedral>& dihedrals)
-    : n_(natoms) {
+                           const std::vector<Dihedral>& dihedrals, bool allowCompact)
+    : n_(natoms), count_(natoms) {
   std::vector<int> cnt(natoms, 0);
   auto slot = [&](int a) { return cnt[a]++; };
-  std::vector<int2> ba, bs;
+  std::vector<int2> ba;
   std::vector<float2> bp;
   for (auto& b : bonds) {
     ba.push_back({b.i, b.j});
-    bs.push_back({slot(b.i), slot(b.j)});
+    slot(b.i); slot(b.j);
     bp.push_back({(float)b.k, (float)b.r0});
   }
-  std::vector<int4> aa, as;
+  std::vector<int4> aa;
   std::vector<float2> ap;
   for (auto& a : angles) {
     aa.push_back({a.i, a.j, a.k, 0});
-    int si = slot(a.i), sj = slot(a.j), sk = slot(a.k);
-    as.push_back({si, sj, sk, 0});
+    slot(a.i); slot(a.j); slot(a.k);
     ap.push_back({(float)a.kt, (float)a.t0});
   }
-  std::vector<int4> da, ds;
+  std::vector<int4> da;
   std::vector<float4> dp;
   // Combine Fourier components with identical atom quadruples: evaluate the geometry
   // and emit its four atomic force updates only once.
@@ -306,7 +335,7 @@ BondedForces::BondedForces(int natoms, const std::vector<Bond>& bonds, const std
   for (const auto& kv : groups) {
     auto a = kv.first;
     da.push_back({a[0], a[1], a[2], a[3]});
-    ds.push_back({slot(a[0]), slot(a[1]), slot(a[2]), slot(a[3])});
+    for (int i : a) slot(i);
     int first = (int)dp.size();
     for (auto pd : kv.second) {
       const auto& d = *pd;
@@ -316,11 +345,21 @@ BondedForces::BondedForces(int natoms, const std::vector<Bond>& bonds, const std
   }
   int maxSlots = cnt.empty() ? 0 : *std::max_element(cnt.begin(), cnt.end());
   for (int& c : cnt) c = std::min(c, 1);  // forces are accumulated in a single entry per atom
-  bondAtoms_.upload(ba); bondSlots_.upload(bs); bondParams_.upload(bp);
-  angleAtoms_.upload(aa); angleSlots_.upload(as); angleParams_.upload(ap);
-  dihedAtoms_.upload(da); dihedSlots_.upload(ds); dihedParams_.upload(dp); dihedRanges_.upload(dr);
-  slotCount_.upload(cnt);
-  combined_.resize((size_t)natoms);
+  if (allowCompact && maxSlots > 0) {
+    const auto first = std::find(cnt.begin(), cnt.end(), 1);
+    const auto last = std::find(cnt.rbegin(), cnt.rend(), 1).base();
+    const int count = int(last - first);
+    if (count < natoms) {
+      compact_ = true;
+      first_ = int(first - cnt.begin());
+      count_ = count;
+    }
+  }
+  if (!compact_) slotCount_.upload(cnt);
+  bondAtoms_.upload(ba); bondParams_.upload(bp);
+  angleAtoms_.upload(aa); angleParams_.upload(ap);
+  dihedAtoms_.upload(da); dihedParams_.upload(dp); dihedRanges_.upload(dr);
+  combined_.resize((size_t)count_);
   log_printf("# Bonded: %zu bonds, %zu angles, %zu dihedral terms (up to %d per atom)\n", ba.size(), aa.size(),
               da.size(), maxSlots);
 }
@@ -473,15 +512,19 @@ void BondedForces::compute(const float4* pos, const Box& box, double* energy, bo
   int nb = (int)bondAtoms_.size(), na = (int)angleAtoms_.size(), nd = (int)dihedAtoms_.size();
   auto align = [](int x) { return (x + 31) / 32 * 32; };
   int angleBase = align(nb), dihedBase = angleBase + align(na), end = dihedBase + nd;
-  CUDA_CHECK(cudaMemsetAsync(combined_.data(), 0, sizeof(float3) * n_, s));
+  CUDA_CHECK(cudaMemsetAsync(combined_.data(), 0, sizeof(float3) * count_, s));
   if (!end && !charmm_) return;
-  Terms T{bondAtoms_.data(), bondSlots_.data(), bondParams_.data(), angleAtoms_.data(), angleSlots_.data(),
-          angleParams_.data(), dihedAtoms_.data(), dihedSlots_.data(), dihedParams_.data(), dihedRanges_.data(), nb, na, nd};
-  auto k = withEnergy ? bonded_kernel<true> : bonded_kernel<false>;
+  Terms T{bondAtoms_.data(), bondParams_.data(), angleAtoms_.data(), angleParams_.data(),
+          dihedAtoms_.data(), dihedParams_.data(), dihedRanges_.data(), nb, na, nd};
   float3* dst = fixed_.size() ? reinterpret_cast<float3*>(fixed_.data()) : combined_.data();
-  const int nsigned = fixed_.size() ? -n_ : n_;
-  if (end)
-    k<<<blocks_for(end, kThreads), kThreads, 0, s>>>(T, angleBase, dihedBase, end, pos, box, dst, nsigned, energy);
+  const int nsigned = fixed_.size() ? -n_ : count_;
+  if (end) {
+    auto kernel = withEnergy ? bonded_kernel<true, true, true> : bonded_kernel<false, true, true>;
+    if (compact_)
+      kernel = withEnergy ? bonded_kernel<true, false, false> : bonded_kernel<false, false, false>;
+    kernel<<<blocks_for(end, kThreads), kThreads, 0, s>>>(T, angleBase, dihedBase, pos, box, dst, nsigned, first_, energy);
+  }
+
   if (charmm_) {
     const int impBase = align(nub_), cmapBase = impBase + align(nimp_), cend = cmapBase + ncmap_;
     if (cend) {
@@ -502,7 +545,8 @@ void BondedForces::set_deterministic(bool on) {
 }
 
 void BondedForces::sum_forces(ForceParts parts, cudaStream_t s) {
-  sum_forces_kernel<<<blocks_for(n_, 256), 256, 0, s>>>(parts);
+  auto kernel = compact_ ? sum_forces_kernel<true> : sum_forces_kernel<false>;
+  kernel<<<blocks_for(n_, 256), 256, 0, s>>>(parts);
   CUDA_CHECK_LAUNCH();
 }
 

@@ -128,6 +128,7 @@ struct ForceParts {
   int nbStride;      // plane spacing in the cell-indexed direct force buffer
   const float3* disp = nullptr;  // LJ-PME reciprocal dispersion force (three planes of n), or null
   const float3* ext = nullptr;   // external forces (restraints, three planes of n), or null
+  int bondFirst = 0, bondCount = 0;  // occupied range when slotCount is null
 };
 
 #ifdef __CUDACC__
@@ -154,11 +155,17 @@ __device__ __forceinline__ void soa_store(float3* base,int n,int a,float3 v) {
   float* p=reinterpret_cast<float*>(base);p[a]=v.x;p[n+a]=v.y;p[2*n+a]=v.z;
 }
 // Sum atom a's force pieces, store the total and return it.
+template<bool Compact = false>
 __device__ __forceinline__ float3 sum_force(const ForceParts& fp, int a) {
   float3 s = make_float3(0.0f, 0.0f, 0.0f);
-  for (int k = 0, m = fp.slotCount[a]; k < m; ++k) {
-    float3 t = soa_load(fp.slots+(size_t)k*fp.n,fp.n,a);
-    s.x += t.x; s.y += t.y; s.z += t.z;
+  if constexpr (Compact) {
+    const int offset = a - fp.bondFirst;
+    if (unsigned(offset) < unsigned(fp.bondCount)) s = soa_load(fp.slots, fp.bondCount, offset);
+  } else {
+    for (int k = 0, m = fp.slotCount[a]; k < m; ++k) {
+      float3 t = soa_load(fp.slots+(size_t)k*fp.n,fp.n,a);
+      s.x += t.x; s.y += t.y; s.z += t.z;
+    }
   }
   const int slot = fp.nbSlot[a];
   float3 t = slot >= 0 ? soa_load(fp.nb,fp.nbStride,slot) : make_float3(0.f,0.f,0.f);
@@ -170,8 +177,9 @@ __device__ __forceinline__ float3 sum_force(const ForceParts& fp, int a) {
   return s;
 }
 
+template<bool MaybeTriclinic = true>
 __device__ __forceinline__ float3 min_image(float3 d, const Box& b) {
-  if (b.tri) {  // OpenMM's order for reduced triclinic boxes: c, then b, then a
+  if (MaybeTriclinic && b.tri) {  // OpenMM's order for reduced triclinic boxes: c, then b, then a
     float s = rintf(d.z * b.invL.z);
     d.x -= s * b.tilt.y; d.y -= s * b.tilt.z; d.z -= s * b.L.z;
     s = rintf(d.y * b.invL.y);

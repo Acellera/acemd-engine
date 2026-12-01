@@ -483,7 +483,11 @@ Simulation::Simulation(const EngineInput& in) : cfg_(in.cfg) {
   std::vector<Angle> angles;
   for (size_t b = 0; b < top_.bonds.size(); ++b) if (!cs.bondConstrained[b]) bonds.push_back(top_.bonds[b]);
   for (size_t a = 0; a < top_.angles.size(); ++a) if (!cs.angleRigid[a]) angles.push_back(top_.angles[a]);
-  bonded_ = std::make_unique<BondedForces>(n_, bonds, angles, top_.dihedrals);
+  const bool compactBonded = !cs.clusters.empty() && !top_.charmm && top_.vsites.empty() && !box_.tri &&
+                          !nonperiodic_ && !cfg_.barostat && !cfg_.ljpme && !cfg_.deterministic && !cfg_.fastmode &&
+                          !in.sys.gb && in.restraints.empty() && in.repulsions.empty() && cfg_.minimize == 0 &&
+                          (cfg_.timestep == 2.0 || cfg_.timestep == 4.0);
+  bonded_ = std::make_unique<BondedForces>(n_, bonds, angles, top_.dihedrals, compactBonded);
   if (top_.charmm) bonded_->set_charmm(top_);
   // ACEMD 4 minimises without constraints and with every bonded term (constrained bonds included)
   if (!cs.clusters.empty() && cfg_.minimize > 0)

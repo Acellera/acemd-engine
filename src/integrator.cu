@@ -52,10 +52,11 @@ __global__ void kick_drift_kernel(int n, float4* pos, float4* posLo, float4* pos
 }
 
 // LangevinMiddle end of step: store the summed force for the next kick and advance the step counter
+template<bool Compact>
 __global__ void middle_finish_kernel(int n, ForceParts fp, unsigned long long* step) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i == 0) *step += 1;
-  if (i < n) sum_force(fp, i);
+  if (i < n) sum_force<Compact>(fp, i);
 }
 
 __device__ __forceinline__ void warp_sum_add(double* out, double v) {
@@ -115,10 +116,11 @@ __device__ float3 com_velocity(const float4* __restrict__ partial, int nb) {
 }
 
 // Second half kick fused with summing the force components.
+template<bool Compact>
 __global__ void kick_kernel(int n, float4* vel, ForceParts fp, float dt, float4* partial) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) {
-    float3 F = sum_force(fp, i);
+    float3 F = sum_force<Compact>(fp, i);
     float4 v = vel[i];
     float k = 0.5f * dt * v.w;
     v.x += k * F.x; v.y += k * F.y; v.z += k * F.z;
@@ -197,12 +199,14 @@ MiddleParams Integrator::middle_params() const {
 }
 
 void Integrator::middle_finish(const ForceParts& fp, cudaStream_t s) {
-  middle_finish_kernel<<<blocks_for(n_, kThreads), kThreads, 0, s>>>(n_, fp, step_.data());
+  auto kernel = fp.slotCount ? middle_finish_kernel<false> : middle_finish_kernel<true>;
+  kernel<<<blocks_for(n_, kThreads), kThreads, 0, s>>>(n_, fp, step_.data());
   CUDA_CHECK_LAUNCH();
 }
 
 void Integrator::kick(float4* vel, const ForceParts& fp, cudaStream_t s) {
-  kick_kernel<<<blocks_for(n_, kThreads), kThreads, 0, s>>>(n_, vel, fp, dt_, partial_.data());
+  auto kernel = fp.slotCount ? kick_kernel<false> : kick_kernel<true>;
+  kernel<<<blocks_for(n_, kThreads), kThreads, 0, s>>>(n_, vel, fp, dt_, partial_.data());
   CUDA_CHECK_LAUNCH();
 }
 
