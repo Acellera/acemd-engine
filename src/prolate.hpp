@@ -46,7 +46,8 @@ struct EspSplit {
   std::vector<double> A, dA, psi;
   bool bcc = false;
   std::array<double,3> bccBox{};  // the box the profile was made for
-  int bccN = 0;
+  int bccN = 0;  // common dimension for cubic fits
+  std::array<int,3> bccGrid{};
   std::vector<float> bccInfluence, bccMinus, bccSI;
 
   // Composed near split (bcc_ortho.cpp): f(x) = a^2-1 - P3(1-x)^2, x=(r/R)^2.
@@ -64,7 +65,8 @@ struct EspSplit {
 };
 EspSplit make_esp_split(double rc, double eps, int degree = 12);
 void prepare_bcc_split(EspSplit& e, int degree);
-EspSplit make_bcc_ortho(const std::array<double,3>& box, double rc, double waterWeight, int order, double targetWater = 0., double roh = .9572, double rhh = 1.5139006545273224, double squareRmsBudget = 0.);
+EspSplit make_bcc_ortho(const std::array<double,3>& box, double rc, double waterWeight, int order, double targetWater = 0., double roh = .9572, double rhh = 1.5139006545273224, double squareRmsBudget = 0.,
+                       const std::array<int,3>& grid = {32,32,32});
 // Add a P-point prolate spreading window with bandwidth cw to the split.
 void make_esp_window(EspSplit& e, int P, double cw);
 // Fourier transform of the window, phihat(w) = integral phi(t) cos(w t) dt (phihat(0) = 1).

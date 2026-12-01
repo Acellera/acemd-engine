@@ -1737,10 +1737,12 @@ Nonbonded::Nonbonded(const Topology& top, const NonbondedParams& p, const Box& b
     // Do not automatically enlarge the discrete P4 brick. Explicit settings
     // may use the inherited dynamically-sized scatter and uncached gather.
     auto meshTile=[&](float d) {
-      const int K=p_.esp->bccN;
-      const float eps=8.f*1.192092896e-7f*K;
-      auto axis=[&](int n,float L){return std::ceil(2.0*K/n+2.0*(d*(K/L)+eps));};
-      return std::max({axis(ncell_.x,box.L.x),axis(ncell_.y,box.L.y),axis(ncell_.z,box.L.z)});
+      const auto& grid=p_.esp->bccGrid;
+      auto axis=[&](int k,int n,float L) {
+        const float eps=8.f*1.192092896e-7f*k;
+        return std::ceil(2.0*k/n+2.0*(d*(k/L)+eps));
+      };
+      return std::max({axis(grid[0],ncell_.x,box.L.x),axis(grid[1],ncell_.y,box.L.y),axis(grid[2],ncell_.z,box.L.z)});
     };
     if (explicitRole && !fits)
       fail("role travel requires separate cutoffs, packable LJ types and all 3 guarded radii inside the NT stencil");

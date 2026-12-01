@@ -12,6 +12,7 @@
 #include <limits>
 #include <numeric>
 #include <random>
+#include <tuple>
 #include <ctime>
 #include <fstream>
 #include <sys/stat.h>
@@ -34,6 +35,40 @@ double env_num(const char* name, double fallback) {
   const char* v = std::getenv(name);
   return v && *v ? std::stod(v) : fallback;
 }
+struct BccGridCandidate {
+  std::array<int,3> grid;
+  double hmax;
+  int points;
+};
+
+std::vector<BccGridCandidate> anisotropic_bcc_grids(const std::array<double,3>& box, double hmaxLimit,
+                                                    const char* overrideGrid) {
+  constexpr int sizes[]={24,32,36,40,48,56,64};
+  std::vector<BccGridCandidate> grids;
+  const auto consider=[&](const std::array<int,3>& grid) {
+    if (grid[0]==grid[1] && grid[1]==grid[2]) return;
+    const std::array<double,3> h={box[0]/grid[0],box[1]/grid[1],box[2]/grid[2]};
+    const auto [low,high]=std::minmax_element(h.begin(),h.end());
+    if (*low>=1.75 && *high<=hmaxLimit && *high<=1.45 * *low)
+      grids.push_back({grid,*high,grid[0]*grid[1]*grid[2]});
+  };
+  if (overrideGrid) {
+    std::array<int,3> grid{};
+    char extra;
+    if (std::sscanf(overrideGrid,"%d,%d,%d %c",&grid[0],&grid[1],&grid[2],&extra)!=3 ||
+        std::any_of(grid.begin(),grid.end(),[](int n){return n<8 || n>128 || n%2;}))
+      fail("ACEMD_BCC_GRID expects three even dimensions from 8 to 128");
+    consider(grid);
+    if (grids.empty()) fail("ACEMD_BCC_GRID does not meet the anisotropic spacing limits");
+  } else {
+    for (int x:sizes) for (int y:sizes) for (int z:sizes) consider({x,y,z});
+    std::sort(grids.begin(),grids.end(),[](const auto& a,const auto& b) {
+      return std::tie(a.points,a.hmax,a.grid)<std::tie(b.points,b.hmax,b.grid);
+    });
+  }
+  return grids;
+}
+
 // Minimiser line search: largest atom displacement along a direction (A), interval tolerance, evaluation limit
 constexpr double kMinDisplacement = 1.0, kMinTolerance = 1e-2;
 constexpr long kMinMaxEvaluations = 1000000000;
@@ -706,6 +741,31 @@ Simulation::Simulation(const EngineInput& in) : cfg_(in.cfg) {
           log_printf("# BCC selection: outside the force-budget model, fixed cutoff %.4f A\n", rc);
         }
       }
+      if (!esp_.bcc && cfg_.bccratio<=0 && !cfg_.ljpme && !box_.tri && !nonperiodic_ &&
+          np.allowBlackwellTensor && *hi>1.45 * *lo && qw2>0 && qw2>=.80*q2 &&
+          Nonbonded::fits_cell_grid(box_,np.pairlist,np.minCellEdge)) {
+        const char* gridOverride=std::getenv("ACEMD_BCC_GRID");
+        const auto grids=anisotropic_bcc_grids(boxDims_,env_num("ACEMD_BCC_HMAX",2.9),gridOverride);
+        const double ratio=32.0*env_num("ACEMD_BCC_MINRATIO",kBccMinRatio);
+        for (const auto& item:grids) {
+          double rc=ratio*item.hmax;
+          for (int attempt=0;attempt<3 && rc<=electroCut && 2*rc<*lo;++attempt) {
+            auto trial=make_bcc_ortho(boxDims_,rc,w,1,w,roh,rhh,squareBudget,item.grid);
+            const double rms=kCoulomb*trial.bccPairForceRms*q2/std::sqrt(n_);
+            if (std::isfinite(rms) && rms<=.009) {
+              esp_=std::move(trial);
+              log_printf("# BCC anisotropic selection: model force RMS %.6g kcal/mol/A; water charge-square fraction %.4f\n",
+                         rms,w);
+              break;
+            }
+            const double next=std::min(electroCut,1.10*rc);
+            if (next<=rc) break;
+            rc=next;
+          }
+          if (esp_.bcc) break;
+        }
+        if (gridOverride && !esp_.bcc) fail("ACEMD_BCC_GRID did not meet the BCC force budget");
+      }
     }
     if (!esp_.bcc) {
       // Prolate mesh. On the fast LJ path (ramp for a 7.5-9 A switch) Coulomb's direct space must end inside the
@@ -726,9 +786,13 @@ Simulation::Simulation(const EngineInput& in) : cfg_(in.cfg) {
       cfg_.pmegridspacing = spacing;
     }
     if (esp_.bcc) {
-      cfg_.pmegrid = {esp_.bccN, esp_.bccN, esp_.bccN};
-      log_printf("# Coulomb: BCC %d cubed, two cosets, %d-point assignments, %.4f A direct support\n",
-                  esp_.bccN, esp_.P, esp_.rc);
+      cfg_.pmegrid = esp_.bccGrid;
+      if (esp_.bccN)
+        log_printf("# Coulomb: BCC %d cubed, two cosets, %d-point assignments, %.4f A direct support\n",
+                   esp_.bccN,esp_.P,esp_.rc);
+      else
+        log_printf("# Coulomb: BCC %d x %d x %d, two cosets, %d-point assignments, %.4f A direct support\n",
+                   cfg_.pmegrid[0],cfg_.pmegrid[1],cfg_.pmegrid[2],esp_.P,esp_.rc);
     }
     np.esp = &esp_;
   }

@@ -3,6 +3,7 @@
 #define SPREAD_CHUNK 256
 #define FORCE_BLOCK 256
 #include "pme.hpp"
+#include <type_traits>
 #include "fft_packed.cuh"
 #include "fft_bcc.cuh"
 #include "fft_bcc_simt.cuh"
@@ -364,6 +365,7 @@ __global__ void __launch_bounds__(SPREAD_BLOCK) esp_spread_kernel(CellView cv, i
 }
 
 #include "bcc_spread_tuned.cuh"
+#include "bcc_rectangular.cuh"
 
 // One thread per atom: interpolate the force from the convolved grid.
 template <int P, bool POW2 = false>
@@ -641,6 +643,31 @@ static std::vector<float4> bcc_blend(const std::vector<float>& plus, const std::
   return blend;
 }
 
+// The half-grid coset shift uses each axis's own Fourier phase.
+static std::vector<float4> rectangular_bcc_blend(const std::vector<float>& plus, const std::vector<float>& minus,
+                                                const std::array<int,3>& grid) {
+  const auto [nx,ny,nz]=grid;
+  const int hx=nx/2, hy=ny/2, hz=nz/2, dz=hz+1;
+  if (plus.size()!=size_t(nx)*ny*dz || minus.size()!=plus.size())
+    fail("rectangular BCC influence size does not match the grid");
+  std::vector<float4> blend(plus.size());
+  for (int x=0;x<nx;++x) for (int y=0;y<ny;++y) for (int z=0;z<dz;++z) {
+    const size_t i=(size_t(x)*ny+y)*dz+z;
+    const int kx=x<=hx ? x : x-nx, ky=y<=hy ? y : y-ny;
+    const double phase=-M_PI*(double(kx)/nx+double(ky)/ny+double(z)/nz);
+    float a=plus[i], b=minus[i];
+    if (z==0 || z==hz) {
+      const size_t m=(size_t((nx-x)%nx)*ny+(ny-y)%ny)*dz+z;
+      const bool swap=((x==hx)+(y==hy)+(z==hz))&1;
+      a=.5f*(a+(swap?minus[m]:plus[m]));
+      b=.5f*(b+(swap?plus[m]:minus[m]));
+    }
+    const float d=.5f*(a-b);
+    blend[i]=make_float4(.5f*(a+b),float(d*std::cos(phase)),float(d*std::sin(phase)),0.f);
+  }
+  return blend;
+}
+
 Pme::Pme(const std::vector<double>& charge, std::array<int, 3> grid, double alpha, const std::array<double, 3>& box,
          const EspSplit* esp)
     : n_((int)charge.size()), K_(grid), dim3_(2 * (grid[2] / 2 + 1)), alpha_(alpha) {
@@ -706,12 +733,12 @@ Pme::Pme(const std::vector<double>& charge, std::array<int, 3> grid, double alph
     CUDA_CHECK(cudaMemcpyToSymbol(cWinNorm, &nrm, sizeof(float)));
   }
   if (bcc_) {
-    const int N=K_[0], h=N/2+1;
-    for(int d=0;d<3;++d) if (K_[d]!=esp->bccN || std::fabs(box[d]-esp->bccBox[d])>0.0001)
+    const bool cubic32=K_==std::array<int,3>{32,32,32};
+    for(int d=0;d<3;++d) if (K_[d]!=esp->bccGrid[d] || std::fabs(box[d]-esp->bccBox[d])>0.0001)
       fail("BCC mesh requires the lattice and box it was designed for");
     const std::vector<float>& plus=esp->bccInfluence;
     const std::vector<float>& minus=esp->bccMinus;
-    const std::vector<float4> blend=bcc_blend(plus,minus,N);
+    const std::vector<float4> blend=cubic32 ? bcc_blend(plus,minus,32) : rectangular_bcc_blend(plus,minus,K_);
     bccBlend_.upload(blend);
     designBox_ = box;
     if(const char* mode=std::getenv("ACEMD_BCC_GATHER")) bccGather_=std::atoi(mode);
@@ -720,7 +747,7 @@ Pme::Pme(const std::vector<double>& charge, std::array<int, 3> grid, double alph
     bccGatherProbe_=std::getenv("ACEMD_BCC_GATHER_PROBE")!=nullptr;
     if(const char* mode=std::getenv("ACEMD_BCC_SPREAD")) bccSpread_=std::atoi(mode);
     else if (bccSI_ && espP_ == 4) bccSpread_ = 3;
-    if (N==32) {
+    if (cubic32) {
       const char* mode=std::getenv("ACEMD_BCC_FFT");
       bccFFT_ = mode ? std::atoi(mode) : 2;
       if (bccFFT_ < 0 || bccFFT_ > 9) fail("ACEMD_BCC_FFT must be 0..9");
@@ -743,7 +770,10 @@ Pme::Pme(const std::vector<double>& charge, std::array<int, 3> grid, double alph
     CUFFT_CHECK(cufftPlan3d(&fwd_, K_[0], K_[1], K_[2], CUFFT_R2C));
     CUFFT_CHECK(cufftPlan3d(&bwd_, K_[0], K_[1], K_[2], CUFFT_C2R));
   }
-  if (bcc_)
+  if (bcc_ && K_!=std::array<int,3>{32,32,32})
+    log_printf("# PME: coherent BCC %d x %d x %d x 2, cutoff %.3f A, exact moment P%d (analytical adjoint)\n",
+               K_[0],K_[1],K_[2],esp->rc,espP_);
+  else if (bcc_)
     log_printf("# PME: coherent BCC %d^3 x 2, cutoff %.3f A, %s P%d cw%g (analytical adjoint)\n",
                 K_[0],esp->rc,bccSI_?"exact moment":"prolate",espP_,esp->cw);
   else if (esp && esp->P)
@@ -861,7 +891,14 @@ void Pme::spread(const CellView& cv, const Box& box, cudaStream_t s, bool gridCl
     if (bcc_) {
       // Deforming retained pair anchors are included in both cosets' tile bound.
       float* q=qarr_.data();const int n=K.x*K.y*dim3_;
-      if(bccSI_) {
+      if (bccSI_ && !(K.x==32 && K.y==32 && K.z==32)) {
+        if (espP_!=4 || SPREAD_BRICK!=2) fail("rectangular BCC requires the two-cell P4 brick");
+        if (!launch_rectangular_tile(espTile_,K,[&](auto tile) {
+          bcc_spread_rectangular<tile.value><<<2*nBlocks,128,0,s>>>(cv,gs,margin,K,dim3_,q);
+        })) {
+          esp_spread_kernel<4,0,0,2,true><<<2*nBlocks,SPREAD_BLOCK,smem,s>>>(cv,BR,gs,K,espTile_,dim3_,margin,q);
+        }
+      } else if(bccSI_) {
         if(!grid32) fail("exact-moment BCC requires a 32-cubed lattice");
 #define BCC_SCATTER(P,T,MODE,GRID) esp_spread_kernel<P,T,32,MODE,true><<<GRID,SPREAD_BLOCK,smem,s>>>(cv,BR,gs,K,espTile_,dim3_,margin,q)
 #define BCC_SCATTER_SELECT(P,T) do { if(bccSpread_==1) BCC_SCATTER(P,T,1,dim3(nBlocks,2)); else BCC_SCATTER(P,T,2,2*nBlocks); } while(0)
@@ -989,8 +1026,14 @@ void Pme::finish(const CellView& cv, const Box& box, float3* force, bool withFor
                                       cv.maxDisplacement*gs.y+8*1.192092896e-7f*K.y,
                                       cv.maxDisplacement*gs.z+8*1.192092896e-7f*K.z);
       float* q=qarr_.data();const int n=K.x*K.y*dim3_;const float scal=0.5f*forceScale;
-      if(bccSI_) {
-        if(K.x!=32 || K.y!=32 || K.z!=32 || SPREAD_BRICK!=2) fail("exact-moment BCC requires the 32-cubed two-cell gather");
+      if (bccSI_ && !(K.x==32 && K.y==32 && K.z==32)) {
+        if (std::getenv("ACEMD_NO_CACHED_GATHER") || !launch_rectangular_tile(espTile_,K,[&](auto tile) {
+          bcc_gather_rectangular<tile.value><<<b,256,0,s>>>(cv,gs,margin,K,dim3_,q,scal,force,n_);
+        })) {
+          bcc_gather_rectangular<0><<<b,256,0,s>>>(cv,gs,margin,K,dim3_,q,scal,force,n_);
+        }
+      } else if(bccSI_) {
+        if(SPREAD_BRICK!=2) fail("exact-moment BCC requires the 32-cubed two-cell gather");
         if(espP_==4 && espTile_<=10 && bccGatherProbe_) {
           cudaStreamCaptureStatus status;
           CUDA_CHECK(cudaStreamIsCapturing(s,&status));

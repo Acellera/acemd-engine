@@ -6,17 +6,17 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <future>
 #include <stdexcept>
 #include <limits>
 
 namespace acemd {
 namespace {
 constexpr double pi = 3.14159265358979323846;
-constexpr int N = 32, H = N/2, D = H+1, M = 2;  // the 32^3 two-coset lattice
+constexpr int M = 2;
 constexpr int B = 8, Q = 64;
 using Vec = std::array<double,B>;
 using Mat = std::array<Vec,B>;
-using Axis = std::array<double,8*N+H+1>;
 
 // Gauss-Legendre integrator in [0,1]. Used only once at startup, never on particles.
 struct Quad {
@@ -40,8 +40,10 @@ struct Quad {
 
 double sinc(double x) {return std::fabs(x)<1e-8 ? 1-x*x/6 : std::sin(x)/x;}
 
-Axis window_intensity(const Quad& q, const float* c) {
-  Axis wt{};
+template <bool Stock>
+std::vector<double> window_intensity(const Quad& q, const float* c, int size) {
+  const int n=Stock ? 32 : size;
+  std::vector<double> wt(size_t(8)*n+n/2+1);
   for (int a=0;a<Q;++a) {
     const double t=q.t[a], x=2*t-1, r=x*x, z=(1-r)*(1-r), v=c[0];
     const double s=.5*(v-t*(1-t))+z*(c[1]+r*c[3]);
@@ -49,23 +51,25 @@ Axis window_intensity(const Quad& q, const float* c) {
     const double m=.5*(s+d), p=.5*(s-d);
     const double w[4]={m,1-t-2*m+p,t+m-2*p,p};
     for (size_t k=0;k<wt.size();++k)
-      for (int j=0;j<4;++j) wt[k]+=q.w[a]*w[j]*std::cos((k*2*pi/N)*(j-1-t));
+      for (int j=0;j<4;++j) wt[k]+=q.w[a]*w[j]*std::cos((k*2*pi/n)*(j-1-t));
   }
   for (double& x:wt) x*=x;
   return wt;
 }
 
+template <bool Stock>
 Vec hankel(double x) {
   // Integral P_{2j}(t) cos(xt) dt on [0,1]. Spherical Bessels computed with
   // upward recurrence above order and downward Miller recurrence below order.
   Vec out{};
   if (x<1e-7) {out[0]=1;return out;}
+  const double inv=Stock ? 0.0 : 1/x;
   const double j0=sinc(x), j1=(j0-std::cos(x))/x;
   if (x>=19) {
     double a=j0,b=j1;
     out[0]=a;
     for (int i=1;i<2*(B-1);++i) {
-      const double c=((2*i+1)/x)*b-a;
+      const double c=(Stock ? (2*i+1)/x : (2*i+1)*inv)*b-a;
       a=b;b=c;
       if (i&1) out[(i+1)/2]=((i+1)&2)?-b:b;
     }
@@ -73,7 +77,7 @@ Vec hankel(double x) {
     double a=0,b=1;
     for (int i=45;i>0;--i) {
       if (i<2*B && !(i&1)) out[i/2]=(i&2)?-b:b;
-      const double c=((2*i+1)/x)*b-a;
+      const double c=(Stock ? (2*i+1)/x : (2*i+1)*inv)*b-a;
       a=b;b=c;
     }
     const double scale=(std::fabs(j0)>std::fabs(j1))?j0/b:j1/a;
@@ -232,52 +236,95 @@ double periodic_regular(const std::array<double,3>& box) {
   return alpha*(real-2/std::sqrt(pi))+pi/(a2*V)*(recip-1);
 }
 
-int octant(int x,int y,int z) {return (x*D+y)*D+z;}
 struct Mode {std::array<Vec,2> c{}; std::array<double,2> norm{};};
-}
 
-EspSplit make_bcc_ortho(const std::array<double,3>& box, double rc, double waterWeight, int order, double targetWater, double roh, double rhh, double squareRmsBudget) {
+template<bool Stock>
+EspSplit fit_bcc_grid(const std::array<double,3>& box, double rc, double waterWeight, int order, double targetWater, double roh, double rhh, double squareRmsBudget,
+                      const std::array<int,3>& grid) {
   if (!(rc>0 && 2*rc<*std::min_element(box.begin(), box.end()) && waterWeight>=0 && waterWeight<=1 &&
         targetWater>=0 && targetWater<=1 &&
         (order==1 || order==2))) throw std::invalid_argument("invalid orthorhombic BCC fit parameters");
+  const int nx=Stock ? 32 : grid[0], ny=Stock ? 32 : grid[1], nz=Stock ? 32 : grid[2];
+  const int hx=nx/2, hy=ny/2, hz=nz/2, dz=hz+1;
+  const auto octant=[&](int x,int y,int z) { return (size_t(x)*(hy+1)+y)*dz+z; };
   const Quad q;
   // Dimensionless C1 moment-exact window trained on a family of analytic
   // solvent structure factors (tools/si_fit_family.py --ratio 2.4). No atomic
   // snapshots; this kernel is evaluated for the actual physical box below.
   constexpr float solventShape[]={.36671100225322f,-.0092870629087298f,.0047363463727301f,.0040502984581905f,.0011180515832606f};
   const auto* shape=solventShape;
-  const auto wt=window_intensity(q,shape);
+  const auto wx=window_intensity<Stock>(q,shape,nx);
+  const auto wy=nx==ny ? wx : window_intensity<Stock>(q,shape,ny);
+  const auto wz=nx==nz ? wx : ny==nz ? wy : window_intensity<Stock>(q,shape,nz);
   const double volume=box[0]*box[1]*box[2], gf=4*pi/volume;
   const double steps[3]={2*pi/box[0], 2*pi/box[1], 2*pi/box[2]};
   Mat obj{};
-  std::vector<Mode> modes(D*D*D);
-  for(int x=0;x<=H;++x) for(int y=0;y<=H;++y) for(int z=0;z<=H;++z) {
-    auto& mode=modes[octant(x,y,z)];
-    const double mult=(x>0&&x<H?2:1)*(y>0&&y<H?2:1)*(z>0&&z<H?2:1);
-    double src[2]={}, dst[2]={};
-    for(int i=-M;i<=M;++i) for(int j=-M;j<=M;++j) for(int k=-M;k<=M;++k) {
-      const int u=x+N*i,v=y+N*j,w=z+N*k;
-      const double a=u*steps[0], b=v*steps[1], c=w*steps[2], k2=a*a+b*b+c*c;
-      if (k2==0) continue;
-      const double kr=std::sqrt(k2);
-      const double swc=1-(4./3)*sinc(kr*roh)+(1./3)*sinc(kr*rhh);
-      const double source=(1-waterWeight)+waterWeight*swc;
-      const double target=(1-targetWater)+targetWater*swc;
-      const double p=wt[std::abs(u)]*wt[std::abs(v)]*wt[std::abs(w)];
-      const int branch=(i+j+k)&1;
-      auto J=hankel(kr*rc);
-      for(double& t:J) t*=gf/k2;
-      outer(obj,J,mult*source*target*k2);
-      src[branch]+=p*source;dst[branch]+=p*target*k2;
-      for (int d=0;d<B;++d) mode.c[branch][d]+=p*source*target*k2*J[d];
-    }
-    for (int i=0;i<2;++i) {
-      const double d=src[i]*dst[i];
-      if ((x||y||z) && d>1.e-24) {
-        mode.norm[i]=1/d;
-        outer(obj,mode.c[i],-mult*mode.norm[i]);
+  std::vector<Mode> modes(size_t(hx+1)*(hy+1)*dz);
+  // Swapping equal axes leaves both alias branches and the objective
+  // unchanged. Fit one of each pair of modes, then fill its mirror.
+  int mirrorA=-1, mirrorB=-1;
+  if constexpr (!Stock) {
+    for (int a=0;a<3 && mirrorA<0;++a) for (int b=a+1;b<3;++b)
+      if (box[a]==box[b] && grid[a]==grid[b]) {mirrorA=a; mirrorB=b; break;}
+  }
+
+  const auto accumulate=[&](int first, int last, Mat& objective) {
+    for(int x=first;x<last;++x) for(int y=0;y<=hy;++y) for(int z=0;z<=hz;++z) {
+      int index[3]={x,y,z};
+      bool mirror=false;
+      if constexpr (!Stock) if (mirrorA>=0) {
+        if (index[mirrorA]>index[mirrorB]) continue;
+        mirror=index[mirrorA]<index[mirrorB];
+      }
+      auto& mode=modes[octant(x,y,z)];
+      const double mult=(mirror?2:1)*(x>0&&x<hx?2:1)*(y>0&&y<hy?2:1)*(z>0&&z<hz?2:1);
+      double src[2]={}, dst[2]={};
+      for(int i=-M;i<=M;++i) for(int j=-M;j<=M;++j) for(int k=-M;k<=M;++k) {
+        const int u=x+nx*i,v=y+ny*j,w=z+nz*k;
+        const double a=u*steps[0], b=v*steps[1], c=w*steps[2], k2=a*a+b*b+c*c;
+        if (k2==0) continue;
+        const double kr=std::sqrt(k2);
+        const double swc=1-(4./3)*sinc(kr*roh)+(1./3)*sinc(kr*rhh);
+        const double source=(1-waterWeight)+waterWeight*swc;
+        const double target=(1-targetWater)+targetWater*swc;
+        const double p=wx[std::abs(u)]*wy[std::abs(v)]*wz[std::abs(w)];
+        const int branch=(i+j+k)&1;
+        auto J=hankel<Stock>(kr*rc);
+        for(double& t:J) t*=gf/k2;
+        outer(objective,J,mult*source*target*k2);
+        src[branch]+=p*source;dst[branch]+=p*target*k2;
+        for (int d=0;d<B;++d) mode.c[branch][d]+=p*source*target*k2*J[d];
+      }
+      for (int i=0;i<2;++i) {
+        const double d=src[i]*dst[i];
+        if ((x||y||z) && d>1.e-24) {
+          mode.norm[i]=1/d;
+          outer(objective,mode.c[i],-mult*mode.norm[i]);
+        }
+      }
+      if constexpr (!Stock) if (mirror) {
+        std::swap(index[mirrorA],index[mirrorB]);
+        modes[octant(index[0],index[1],index[2])]=mode;
       }
     }
+  };
+  if constexpr (Stock) {
+    accumulate(0,hx+1,obj);
+  } else {
+    // Each slab owns its octant rows. Reduce the objectives in slab order.
+    constexpr int slabs=8;
+    std::array<Mat,slabs> objectives{};
+    std::array<std::future<void>,slabs-1> workers;
+    const auto fit_slab=[&](int i) {
+      // With mirrored x and y the first slices have more rows. Round robin
+      // assignment keeps the amount of work per slab similar.
+      for (int x=i;x<=hx;x+=slabs) accumulate(x,x+1,objectives[i]);
+    };
+    for (int i=1;i<slabs;++i) workers[i-1]=std::async(std::launch::async,fit_slab,i);
+    fit_slab(0);
+    for (auto& worker:workers) worker.get();
+    for (const Mat& slab:objectives)
+      for (int i=0;i<B;++i) for (int j=0;j<=i;++j) obj[i][j]+=slab[i][j];
   }
   auto leg=solve(obj,order);
   std::array<double,4> squared{};
@@ -306,37 +353,42 @@ EspSplit make_bcc_ortho(const std::array<double,3>& box, double rc, double water
     for (int j=1;j<B;++j) sum+=leg[j]*(P[2*j+1]-P[2*j-1])/(t*(4*j+1));
     for(int j=0;j<B;++j) e.A[j]+=sum*std::cos(j*theta)*(j?1.:.5)/B;
   }
-  e.rc=rc; e.bcc=true; e.bccBox=box; e.bccN=N; e.P=4;
+  e.rc=rc; e.bcc=true; e.bccBox=box; e.bccGrid={nx,ny,nz}; e.P=4;
+  e.bccN=nx==ny && ny==nz ? nx : 0;
   e.bccSI.assign(shape,shape+5);
   prepare_bcc_split(e,B-1);
-  e.bccInfluence.resize(N*N*D);
-  e.bccMinus.resize(N*N*D);
-  for (int i=0;i<N;++i) for (int j=0;j<N;++j) for (int k=0;k<=H;++k) {
-    const Mode& m=modes[octant(std::min(i,N-i),std::min(j,N-j),k)];
-    const int idx=(i*N+j)*D+k;
+  e.bccInfluence.resize(size_t(nx)*ny*dz);
+  e.bccMinus.resize(e.bccInfluence.size());
+  for (int i=0;i<nx;++i) for (int j=0;j<ny;++j) for (int k=0;k<=hz;++k) {
+    const Mode& m=modes[octant(std::min(i,nx-i),std::min(j,ny-j),k)];
+    const size_t idx=(size_t(i)*ny+j)*dz+k;
     e.bccInfluence[idx]=float(dot(m.c[0],leg)*m.norm[0]);
     e.bccMinus[idx]=float(dot(m.c[1],leg)*m.norm[1]);
   }
   // Infinite-frequency phase average converges rapidly for the C1 assignment.
-  // Nyquist reflection swaps the two branches for odd numbers of wrapped axes,
-  // so use the same symmetry as the solver's blend when computing the diagonal.
-  std::array<double,N> even{}, odd{};
-  for (int x=0;x<N;++x) for (int i=-8;i<=8;++i) {
-    const int k=(x<=H?x:x-N)+N*i;
-    ((i&1)?odd:even)[x]+=wt[std::abs(k)];
-  }
+  // Reflect the Nyquist boundary with the same branch swap used by the blend.
+  const auto parity_weights=[](int n,const std::vector<double>& wt) {
+    std::vector<std::array<double,2>> out(n);
+    for (int x=0;x<n;++x) for (int i=-8;i<=8;++i) {
+      const int k=(x<=n/2?x:x-n)+n*i;
+      out[x][i&1]+=wt[std::abs(k)];
+    }
+    return out;
+  };
+  const auto px=parity_weights(nx,wx), py=parity_weights(ny,wy), pz=parity_weights(nz,wz);
   double diagonal=0;
-  for (int x=0;x<N;++x) for (int y=0;y<N;++y) for (int z=0;z<=H;++z) {
-    const int idx=(x*N+y)*D+z;
+  for (int x=0;x<nx;++x) for (int y=0;y<ny;++y) for (int z=0;z<=hz;++z) {
+    const size_t idx=(size_t(x)*ny+y)*dz+z;
     double a=e.bccInfluence[idx],b=e.bccMinus[idx];
-    if (z==0 || z==H) {
-      const int m=(((N-x)%N)*N+(N-y)%N)*D+z;
-      const bool swap=((x==H)+(y==H)+(z==H))&1;
+    if (z==0 || z==hz) {
+      const size_t m=(size_t((nx-x)%nx)*ny+(ny-y)%ny)*dz+z;
+      const bool swap=((x==hx)+(y==hy)+(z==hz))&1;
       a=.5*(a+(swap?e.bccMinus[m]:e.bccInfluence[m]));
       b=.5*(b+(swap?e.bccInfluence[m]:e.bccMinus[m]));
     }
-    const double E=even[x]*even[y]+odd[x]*odd[y], O=even[x]*odd[y]+odd[x]*even[y];
-    diagonal+=(a*(E*even[z]+O*odd[z])+b*(E*odd[z]+O*even[z]))*(z>0&&z<H?2:1);
+    const double E=px[x][0]*py[y][0]+px[x][1]*py[y][1];
+    const double O=px[x][0]*py[y][1]+px[x][1]*py[y][0];
+    diagonal+=(a*(E*pz[z][0]+O*pz[z][1])+b*(E*pz[z][1]+O*pz[z][0]))*(z>0&&z<hz?2:1);
   }
   for(int i=0;i<Q;++i) {
     const double t=q.t[i];
@@ -346,7 +398,20 @@ EspSplit make_bcc_ortho(const std::array<double,3>& box, double rc, double water
   e.meshSelfOffset=.5*(e.farAtZero+periodic_regular(box)+e.nearMean-diagonal);
   e.bccPairForceRms=std::sqrt(std::max(0.,dot(leg,mul(obj,leg))));
   log_printf("# BCC fit: h %g %g %g, Rc %g A, C%d split, per-pair model %.7g A^-2, mesh self %.6g A^-1\n",
-              box[0]/N,box[1]/N,box[2]/N,rc,order,e.bccPairForceRms,e.meshSelfOffset);
+              box[0]/nx,box[1]/ny,box[2]/nz,rc,order,e.bccPairForceRms,e.meshSelfOffset);
   return e;
 }
+}  // namespace
+
+EspSplit make_bcc_ortho(const std::array<double,3>& box, double rc, double waterWeight, int order,
+                       double targetWater, double roh, double rhh, double squareRmsBudget,
+                       const std::array<int,3>& grid) {
+  for (int n:grid)
+    if (n<2 || n%2 || n>std::numeric_limits<int>::max()/10)
+      throw std::invalid_argument("BCC grid dimensions must be positive even integers");
+  if (grid==std::array<int,3>{32,32,32})
+    return fit_bcc_grid<true>(box,rc,waterWeight,order,targetWater,roh,rhh,squareRmsBudget,grid);
+  return fit_bcc_grid<false>(box,rc,waterWeight,order,targetWater,roh,rhh,squareRmsBudget,grid);
+}
+
 }  // namespace acemd
