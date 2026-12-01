@@ -49,6 +49,36 @@ enum Status {
 
 __device__ __forceinline__ float3 add3(float4 p, float4 s) { return make_float3(p.x + s.x, p.y + s.y, p.z + s.z); }
 
+// The rows of the Cartesian-to-fractional transform are the reciprocal
+// plane normals. A cell of width d/nc in each normal direction bounds the
+// fractional displacement of every pair in the two-cell NT shell.
+std::array<double,3> triclinic_planes(const Box& box) {
+  const double a=box.L.x, b=box.L.y, c=box.L.z;
+  const double xy=box.tilt.x/b, yz=box.tilt.z/c;
+  const double xz=xy*yz-box.tilt.y/c;
+  return {a/std::sqrt(1.+xy*xy+xz*xz),b/std::sqrt(1.+yz*yz),c};
+}
+
+double triclinic_min_edge(const Box& box, double minEdge) {
+  // Reserve room for FP32 hashing and the Cartesian shift of the anchors.
+  return minEdge+1e-5*std::max({box.L.x,box.L.y,box.L.z});
+}
+
+__host__ __device__ float4 triclinic_shift(float x, float y, float z, const Box& box) {
+  return make_float4(x*box.L.x+y*box.tilt.x+z*box.tilt.y,y*box.L.y+z*box.tilt.z,z*box.L.z,0.f);
+}
+
+// Floor the full fractional coordinates, including the fractional parts
+// of the upper axes. Cartesian wrapping of whole molecules is independent.
+__device__ __forceinline__ float4 triclinic_fraction(float4 p, const Box& box, float4& shift) {
+  const float z=p.z*box.invL.z;
+  const float y=(p.y-z*box.tilt.z)*box.invL.y;
+  const float x=(p.x-z*box.tilt.y-y*box.tilt.x)*box.invL.x;
+  const float i=floorf(x), j=floorf(y), k=floorf(z);
+  shift=triclinic_shift(-i,-j,-k,box);
+  return make_float4(x-i,y-j,z-k,0.f);
+}
+
 // ---------------------------------------------------------------- hashing
 
 // Update live cell positions and mark the exact same rebuild predicate.
@@ -109,7 +139,7 @@ __device__ __forceinline__ unsigned cell_sort_code(const float4 r, const float4 
 
 // Mode 0 is the original hash, 1 writes keys into existing/arrival slots,
 // and 2 full-hashes keys as an independent control for the sort change.
-template<int Mode=0, bool RoleTravel=false, bool Role3=false>
+template<int Mode=0, bool RoleTravel=false, bool Role3=false, bool Tri=false>
 __global__ void hash_kernel(int n, const float4* __restrict__ pos, Box box, int3 nc, int* count, int* cellAtom,
                             float4* shift, float4* posRef, int* cellSlot, unsigned int* atomColumn, int* status,
                             const float4* __restrict__ driftVel, float tau, float dmax,
@@ -141,19 +171,28 @@ __global__ void hash_kernel(int n, const float4* __restrict__ pos, Box box, int3
       if (!(dot(actual,actual)<=1.001f*dmax*dmax)) p=x;
     }
   }
-  float f[3] = {p.x * box.invL.x, p.y * box.invL.y, p.z * box.invL.z};
-  float L[3] = {box.L.x, box.L.y, box.L.z};
-  int N[3] = {nc.x, nc.y, nc.z}, c[3];
-  float w[3];
-  for (int d = 0; d < 3; ++d) {
-    float fr = f[d] - floorf(f[d]);
-    c[d] = min((int)(fr * N[d]), N[d] - 1);
-    w[d] = fr * L[d];
+  int c[3];
+  float4 sh, frac{};
+  if constexpr (Tri) {
+    frac=triclinic_fraction(p,box,sh);
+    c[0]=min((int)(frac.x*nc.x),nc.x-1);
+    c[1]=min((int)(frac.y*nc.y),nc.y-1);
+    c[2]=min((int)(frac.z*nc.z),nc.z-1);
+  } else {
+    float f[3] = {p.x * box.invL.x, p.y * box.invL.y, p.z * box.invL.z};
+    float L[3] = {box.L.x, box.L.y, box.L.z};
+    int N[3] = {nc.x, nc.y, nc.z};
+    float w[3];
+    for (int d = 0; d < 3; ++d) {
+      float fr = f[d] - floorf(f[d]);
+      c[d] = min((int)(fr * N[d]), N[d] - 1);
+      w[d] = fr * L[d];
+    }
+    sh = make_float4(w[0] - p.x, w[1] - p.y, w[2] - p.z, 0.0f);
   }
   const unsigned int col = c[0] + nc.x * c[1];
   const int cell = col + nc.x * nc.y * c[2];
   atomColumn[a] = column_bit(col);
-  const float4 sh = make_float4(w[0] - p.x, w[1] - p.y, w[2] - p.z, 0.0f);
   shift[a] = sh;
   if constexpr (RoleTravel) p.w=safe2;
   posRef[a] = p;
@@ -161,8 +200,11 @@ __global__ void hash_kernel(int n, const float4* __restrict__ pos, Box box, int3
   if constexpr (Mode != 0) {
     // As in the original reorder, reference geometry is predictive only
     // when enabled. When absent p == x, including the forced/no-velocity path.
-    if (morton) key |= cell_sort_code(p, sh, make_int3(c[0],c[1],c[2]), invEdge, roleSort,
-                                      roleSort&&lj_active(ljRows,type[a])) << 26;
+    if (morton) {
+      const auto cell=make_int3(c[0],c[1],c[2]);
+      if constexpr (Tri) key |= cell_sort_code(frac,float4{},cell,make_float3(nc.x,nc.y,nc.z)) << 26;
+      else key |= cell_sort_code(p, sh, cell, invEdge, roleSort,roleSort&&lj_active(ljRows,type[a])) << 26;
+    }
   }
   if constexpr (Mode == 1) {
     const int prior = cellSlot[a];
@@ -347,6 +389,7 @@ __global__ void order_merged_cells(int nCells, int* __restrict__ count, int* __r
 
 // Optional independent audit of all inverse mappings, membership, exact
 // order, images, charges, types and exclusion columns after every rebuild.
+template<bool Tri=false>
 __global__ void audit_refill_kernel(int n, int ncells, int3 nc, Box box, float3 invEdge, bool morton,
                                     const float4* pos, const float4* ref, const float4* shift,
                                     const int* count, const int* atom, const int* slot,
@@ -369,11 +412,19 @@ __global__ void audit_refill_kernel(int n, int ncells, int3 nc, Box box, float3 
     const int cell=k/kCap, t=k%kCap;
     ok &= t<count[cell] && atom[k]==a;
     const float4 p=pos[a], r=ref[a], sh=shift[a], live=cellPos[k];
-    const float hx=r.x*box.invL.x,hy=r.y*box.invL.y,hz=r.z*box.invL.z;
-    const float fx=hx-floorf(hx),fy=hy-floorf(hy),fz=hz-floorf(hz);
+    float fx,fy,fz;
+    float4 frac{}, image{};
+    if constexpr (Tri) {
+      frac=triclinic_fraction(r,box,image);
+      fx=frac.x; fy=frac.y; fz=frac.z;
+    } else {
+      const float hx=r.x*box.invL.x,hy=r.y*box.invL.y,hz=r.z*box.invL.z;
+      fx=hx-floorf(hx); fy=hy-floorf(hy); fz=hz-floorf(hz);
+    }
     const int3 c=make_int3(min((int)(fx*nc.x),nc.x-1),min((int)(fy*nc.y),nc.y-1),min((int)(fz*nc.z),nc.z-1));
     ok &= cell==c.x+nc.x*(c.y+nc.y*c.z);
-    ok &= sh.x==fmaf(fx,box.L.x,-r.x) && sh.y==fmaf(fy,box.L.y,-r.y) && sh.z==fmaf(fz,box.L.z,-r.z);
+    if constexpr (Tri) ok &= sh.x==image.x && sh.y==image.y && sh.z==image.z;
+    else ok &= sh.x==fmaf(fx,box.L.x,-r.x) && sh.y==fmaf(fy,box.L.y,-r.y) && sh.z==fmaf(fz,box.L.z,-r.z);
     ok &= columns[a]==column_bit(c.x+nc.x*c.y);
     ok &= live.x==p.x+sh.x && live.y==p.y+sh.y && live.z==p.z+sh.z && live.w==charge[a];
     ok &= cellType[k]==type[a];
@@ -388,8 +439,16 @@ __global__ void audit_refill_kernel(int n, int ncells, int3 nc, Box box, float3 
       const int b=atom[k-1];
       if (b<0 || b>=n) ok=false;
       else {
-        const unsigned ca=morton ? cell_sort_code(r,sh,c,invEdge,roleSort,roleSort&&lj_active(ljRows,type[a])) : 0;
-        const unsigned cb=morton ? cell_sort_code(ref[b],shift[b],c,invEdge,roleSort,roleSort&&lj_active(ljRows,type[b])) : 0;
+        unsigned ca,cb;
+        if constexpr (Tri) {
+          float4 image;
+          const auto scale=make_float3(nc.x,nc.y,nc.z);
+          ca=morton ? cell_sort_code(frac,float4{},c,scale) : 0;
+          cb=morton ? cell_sort_code(triclinic_fraction(ref[b],box,image),float4{},c,scale) : 0;
+        } else {
+          ca=morton ? cell_sort_code(r,sh,c,invEdge,roleSort,roleSort&&lj_active(ljRows,type[a])) : 0;
+          cb=morton ? cell_sort_code(ref[b],shift[b],c,invEdge,roleSort,roleSort&&lj_active(ljRows,type[b])) : 0;
+        }
         ok &= cb<ca || (cb==ca && b<a);
       }
     }
@@ -826,6 +885,19 @@ __device__ __forceinline__ JEntry load_j(const unsigned int* __restrict__ list, 
   return j;
 }
 
+template<bool Packed>
+__device__ __forceinline__ JEntry load_triclinic_j(const unsigned* list, int idx, int psize,
+    const StencilShared& sh, const float4* cellPos, const int* cellType,
+    const float4* pos, const int* cellAtom) {
+  JEntry j=load_j<Packed>(list,idx,psize,sh,cellPos,cellType);
+  if (const unsigned word=j.pp) {
+    const int slot=sh.cell[j_slot(word)]*kCap+(word&63u);
+    const float4 p=pos[cellAtom[slot]];
+    j.pos=make_float3(p.x,p.y,p.z);
+  }
+  return j;
+}
+
 // Interaction parameters: Ewald coefficient and the CHARMM switch (sw2 = switchdist^2,
 // ids = 1 / (rc^2 - sw2)^3).
 #ifndef ESP_DEG
@@ -1023,6 +1095,16 @@ __device__ __forceinline__ void interact(JEntry& j, unsigned int urBit, float3 p
   }
 }
 
+template<bool E,bool Switch,bool Ext>
+__device__ __forceinline__ void interact_triclinic(JEntry& j, unsigned bit, float3 posI, float qI, int typeI,
+    const float2* lj, int nTypes, float rc2, float3& fI, float& eVdw, float& eElec, const Box& box) {
+  if (!(j.pp&bit)) return;
+  JEntry image=j;
+  image.pos=min_image(make_float3(j.pos.x-posI.x,j.pos.y-posI.y,j.pos.z-posI.z),box);
+  interact<E,false,Switch,false,false,Ext>(image,bit,float3{},qI,typeI,lj,nTypes,rc2,fI,eVdw,eElec);
+  j.f=image.f;
+}
+
 // s14/excl_bond_pme: one atom's exclusion and 1-4 corrections (per-atom lists, both directions,
 // applied inside the cutoff as ACEMD). Evaluated inside the pair kernel by the block of the atom's
 // home cell (this replaced ACEMD's separate kernel, which had to run before the pair kernel).
@@ -1138,7 +1220,7 @@ __global__ void small_pairs_kernel(int n, const float4* __restrict__ pos, const 
 }
 
 template <bool E, bool ESP, bool SWITCH, bool LJS, bool Fused = false, bool ShortCoulomb = false, bool Tensor=false, bool SharedRamp=false, bool Ext=true,
-          bool Role3=false, bool QRows=false, bool Triangle=false, bool Square=false>
+          bool Role3=false, bool QRows=false, bool Triangle=false, bool Square=false, bool Tri=false>
 __global__ void __launch_bounds__(32 * kPairWarps, 8)
     pair_kernel(int nCells, const int* __restrict__ cellOrder, const int* __restrict__ count, const int* __restrict__ cellType,
                 const float4* __restrict__ cellPos, const int* __restrict__ stencilCell,
@@ -1182,7 +1264,7 @@ __global__ void __launch_bounds__(32 * kPairWarps, 8)
       __syncthreads();  // lists are produced and consumed exclusively by our own CTA
     }
   }
-  for (int k = tid; k < kStage/4; k += 32*kPairWarps) {
+  if constexpr (!Tri) for (int k = tid; k < kStage/4; k += 32*kPairWarps) {
     reinterpret_cast<int4*>(fx)[k]=make_int4(0,0,0,0);
     reinterpret_cast<int4*>(fy)[k]=make_int4(0,0,0,0);
     reinterpret_cast<int4*>(fz)[k]=make_int4(0,0,0,0);
@@ -1199,7 +1281,13 @@ __global__ void __launch_bounds__(32 * kPairWarps, 8)
   __syncthreads();
   const int towerSize = sh.cum[kTower];
   auto addAt = [&](int k, int slot, int t, float3 f) {
-    if (k < kStageEnd && fabsf(f.x) < kFixMax && fabsf(f.y) < kFixMax && fabsf(f.z) < kFixMax) {
+    if constexpr (Tri) {
+      // Aggregate in FP32 without quantizing the partial forces.
+      if (f.x!=0.f || f.y!=0.f || f.z!=0.f) {
+        const int g=sh.cell[slot]*kCap+t;
+        atomicAdd(dst+g,f.x); atomicAdd(dst+forceN+g,f.y); atomicAdd(dst+2*forceN+g,f.z);
+      }
+    } else if (k < kStageEnd && fabsf(f.x) < kFixMax && fabsf(f.y) < kFixMax && fabsf(f.z) < kFixMax) {
       atomicAdd(fx + k, __float2int_rn(f.x * kFix));
       atomicAdd(fy + k, __float2int_rn(f.y * kFix));
       atomicAdd(fz + k, __float2int_rn(f.z * kFix));
@@ -1230,7 +1318,12 @@ __global__ void __launch_bounds__(32 * kPairWarps, 8)
       tidI = ii - sh.cum[ci];
       int src = sh.cell[ci] * kCap + tidI;
       float4 p = cellPos[src];
-      posI = add3(p, make_float4(sh.sx[ci],sh.sy[ci],sh.sz[ci],0.f));
+      if constexpr (Tri) {
+        const float4 original=pos[cellAtom[src]];
+        posI=make_float3(original.x,original.y,original.z);
+      } else {
+        posI = add3(p, make_float4(sh.sx[ci],sh.sy[ci],sh.sz[ci],0.f));
+      }
       qI = p.w;
       typeI = cellType[src];
     }
@@ -1245,11 +1338,18 @@ __global__ void __launch_bounds__(32 * kPairWarps, 8)
         constexpr int batch = decltype(width)::value;
         JEntry j[batch];
 #pragma unroll
-        for (int m = 0; m < batch; ++m) j[m] = load_j<LJS,CoulombOnly>(list, p + 32 * m + lane, psize, sh, cellPos, cellType);
+        for (int m = 0; m < batch; ++m) {
+          if constexpr (Tri)
+            j[m] = load_triclinic_j<LJS>(list, p + 32 * m + lane, psize, sh, cellPos, cellType, pos, cellAtom);
+          else j[m] = load_j<LJS,CoulombOnly>(list, p + 32 * m + lane, psize, sh, cellPos, cellType);
+        }
         for (unsigned int urBit = 1u << 24; urBit; urBit <<= 1) {
 #pragma unroll
-          for (int m = 0; m < batch; ++m)
-            interact<E, ESP, SWITCH, ShortCoulomb, SharedRamp,Ext,CoulombOnly,Triangle,Square>(j[m], urBit, posI, qI, typeI, lj, nTypes, rc2, fI, eVdw, eElec);
+          for (int m = 0; m < batch; ++m) {
+            if constexpr (Tri)
+              interact_triclinic<E,SWITCH,Ext>(j[m],urBit,posI,qI,typeI,lj,nTypes,rc2,fI,eVdw,eElec,box);
+            else interact<E, ESP, SWITCH, ShortCoulomb, SharedRamp,Ext,CoulombOnly,Triangle,Square>(j[m], urBit, posI, qI, typeI, lj, nTypes, rc2, fI, eVdw, eElec);
+          }
           // rotate the i-set down by one lane within its kW-lane segment (ACEMD nonbonded_nt_pair)
           int src = (lane & ~(kW - 1)) | ((lane + 1) & (kW - 1));
           qI = __shfl_sync(0xffffffffu, qI, src);
@@ -1327,17 +1427,19 @@ __global__ void __launch_bounds__(32 * kPairWarps, 8)
     warp_add_energy(energy + kEVdw, eVdw);
     warp_add_energy(energy + kEElec, eElec);
   }
-  __syncthreads();
-  // add the staged forces of the occupied slots to the atoms
-  // Each warp flushes complete cell segments. Physical atom slots are
-  // contiguous within a cell, and no flat-index stencil search is needed.
-  for (int slot = warp; slot < kStencil; slot += kPairWarps) {
-    const int begin = sh.cum[slot], end = min(sh.cum[slot+1], kStageEnd);
-    for (int k = begin + lane; k < end; k += 32) {
-      const float x = fx[k] * kInvFix, y = fy[k] * kInvFix, z = fz[k] * kInvFix;
-      if (x == 0.0f && y == 0.0f && z == 0.0f) continue;
-      const int g = sh.cell[slot] * kCap + k - begin;
-      atomicAdd(dst+g, x); atomicAdd(dst+forceN+g, y); atomicAdd(dst+2*forceN+g, z);
+  if constexpr (!Tri) {
+    __syncthreads();
+    // add the staged forces of the occupied slots to the atoms
+    // Each warp flushes complete cell segments. Physical atom slots are
+    // contiguous within a cell, and no flat-index stencil search is needed.
+    for (int slot = warp; slot < kStencil; slot += kPairWarps) {
+      const int begin = sh.cum[slot], end = min(sh.cum[slot+1], kStageEnd);
+      for (int k = begin + lane; k < end; k += 32) {
+        const float x = fx[k] * kInvFix, y = fy[k] * kInvFix, z = fz[k] * kInvFix;
+        if (x == 0.0f && y == 0.0f && z == 0.0f) continue;
+        const int g = sh.cell[slot] * kCap + k - begin;
+        atomicAdd(dst+g, x); atomicAdd(dst+forceN+g, y); atomicAdd(dst+2*forceN+g, z);
+      }
     }
   }
 }
@@ -1480,7 +1582,8 @@ void Nonbonded::setup_geometry(bool useTensor) {
         int home = i + ncell_.x * (j + ncell_.y * k);
         auto put = [&](int s, int ii, int jj, int kk, int ox, int oy, int oz) {
           sCell[home * kStencil + s] = ii + ncell_.x * (jj + ncell_.y * kk);
-          sShift[home * kStencil + s] = make_float4(ox * box_.L.x, oy * box_.L.y, oz * box_.L.z, 0.0f);
+          sShift[home * kStencil + s] = box_.tri ? triclinic_shift(ox,oy,oz,box_) :
+              make_float4(ox * box_.L.x, oy * box_.L.y, oz * box_.L.z, 0.0f);
         };
         // Continuous tower traversal: +2,+1,home,-1,-2.
         // This brings the boundaries between adjacent i-sets spatially closer.
@@ -1530,17 +1633,47 @@ __global__ void rescale_geometry_kernel(int nShift, float4* shift, int nCells, f
   }
 }
 
+__global__ void rescale_triclinic_stencil(int n, float4* shift, Box old, Box box) {
+  const int i=blockIdx.x*blockDim.x+threadIdx.x;
+  if (i>=n) return;
+  const float4 v=shift[i];
+  const float z=rintf(v.z*old.invL.z);
+  const float y=rintf((v.y-z*old.tilt.z)*old.invL.y);
+  const float x=rintf((v.x-z*old.tilt.y-y*old.tilt.x)*old.invL.x);
+  shift[i]=triclinic_shift(x,y,z,box);
+}
+
+bool Nonbonded::fits_cell_grid(const Box& box, float pairlist, float minCellEdge) {
+  const float e = pairlist / 2 > minCellEdge ? pairlist / 2 : minCellEdge;
+  if (!box.tri)
+    return box.L.x < 5000.f && box.L.x / e >= 5.f && box.L.y / e >= 5.f && box.L.z / e >= 5.f;
+  const auto plane=triclinic_planes(box);
+  return std::min({plane[0],plane[1],plane[2]})>=5*triclinic_min_edge(box,e);
+}
+
 // Box change (barostat): keep the cell grid while its cells stay at least the minimum edge; the pair list is
 // rebuilt by the next update(force = true). esp: the (rescaled) Coulomb split, or null to keep the current one.
 bool Nonbonded::set_box(const Box& box, const EspSplit* esp, cudaStream_t s) {
+  if (box_.tri!=box.tri) return false;
   if (small_) {
     if (2 * p_.cutoff > std::min({box.L.x, box.L.y, box.L.z})) fail("the box has shrunk below twice the cutoff");
+    if (box.tri && !p_.allPairs && fits_cell_grid(box,p_.pairlist,p_.minCellEdge)) return false;
     box_ = box;
     return true;
   }
   const double minEdge = std::max(p_.pairlist / 2.0, (double)p_.minCellEdge);
   static const bool forceRebuild = std::getenv("ACEMD_DEBUG_FORCE_REBUILD") != nullptr;  // stress test of rebuilds
   if (forceRebuild) return false;
+  if (box.tri) {
+    const auto plane=triclinic_planes(box);
+    const double edge=triclinic_min_edge(box,minEdge);
+    if (plane[0]/ncell_.x<edge || plane[1]/ncell_.y<edge || plane[2]/ncell_.z<edge) return false;
+    const int nShift=nCells_*kStencil;
+    rescale_triclinic_stencil<<<blocks_for(nShift,256),256,0,s>>>(nShift,stencilShift_.data(),box_,box);
+    CUDA_CHECK_LAUNCH();
+    box_=box;
+    return true;
+  }
   if (box.L.x / ncell_.x < minEdge || box.L.y / ncell_.y < minEdge || box.L.z / ncell_.z < minEdge) return false;
   if (esp && esp->rc > p_.cutoff) return false;
   const int nShift = nCells_ * kStencil;
@@ -1642,12 +1775,17 @@ Nonbonded::Nonbonded(const Topology& top, const NonbondedParams& p, const Box& b
   { const char* e = std::getenv("ACEMD_CELL_ORDER"); cellMorton_ = !(e && std::strcmp(e, "index") == 0); }
   ncell_ = make_int3((int)std::floor(box.L.x / minEdge), (int)std::floor(box.L.y / minEdge),
                      (int)std::floor(box.L.z / minEdge));
+  if (box.tri) {
+    const auto plane=triclinic_planes(box);
+    const double edge=triclinic_min_edge(box,minEdge);
+    ncell_=make_int3(int(std::floor(plane[0]/edge)),int(std::floor(plane[1]/edge)),int(std::floor(plane[2]/edge)));
+  }
   if (const char* fr = std::getenv("ACEMD_DEBUG_FORCE_REBUILD"); fr && std::string(fr) == "2") {
     static int flip = 0;  // stress test: alternate the cell counts between rebuilds
     const int k = flip++ % 4;
     if (k == 1) ncell_.z -= 1; else if (k == 2) ncell_.x -= 1; else if (k == 3) { ncell_.y -= 1; ncell_.z -= 1; }
   }
-  if (p_.allPairs || box.tri || ncell_.x < 5 || ncell_.y < 5 || ncell_.z < 5) {
+  if (p_.allPairs || ncell_.x < 5 || ncell_.y < 5 || ncell_.z < 5) {
     // Small box: all-pairs kernel (Gaussian Ewald split only)
     if (p_.esp) fail("internal: small boxes use the Gaussian Ewald split");
     if (2 * p_.cutoff > std::min({box.L.x, box.L.y, box.L.z})) fail("the cutoff must be at most half the box edge");
@@ -1699,11 +1837,11 @@ Nonbonded::Nonbonded(const Topology& top, const NonbondedParams& p, const Box& b
   CUDA_CHECK(cudaDeviceGetAttribute(&ccMajor, cudaDevAttrComputeCapabilityMajor, device));
   CUDA_CHECK(cudaDeviceGetAttribute(&ccMinor, cudaDevAttrComputeCapabilityMinor, device));
   const char* tensorOption = std::getenv("ACEMD_NB_TENSOR");
-  const bool tensor = ccMajor >= 8 && (tensorOption ? std::atoi(tensorOption) > 0 : ccMajor == 8 && ccMinor == 9);
+  const bool tensor = !box.tri && ccMajor >= 8 && (tensorOption ? std::atoi(tensorOption) > 0 : ccMajor == 8 && ccMinor == 9);
   const char* roleSortOption = std::getenv("ACEMD_NB_ROLE_SORT");
   // On SM 12.0, use tensor lists only with the automatic three-role plan. Its
   // Coulomb-only rows and shorter LJ lists save work in the force kernel.
-  const bool tensorForWaterRoles = !tensorOption && ccMajor == 12 && ccMinor == 0 && p_.allowBlackwellTensor &&
+  const bool tensorForWaterRoles = !box.tri && !tensorOption && ccMajor == 12 && ccMinor == 0 && p_.allowBlackwellTensor &&
                                    cellMorton_ && !roleOpt && !role3Opt && !roleSortOption &&
                                    !std::getenv("ACEMD_NO_FUSE_REBUILD");
   // Enable the measured policy only for rigid solvent with LJ-inactive H and
@@ -1887,8 +2025,13 @@ Nonbonded::Nonbonded(const Topology& top, const NonbondedParams& p, const Box& b
   status_.resize(kNumStatus);
   status_.zero();
 
-  log_printf("# Nonbonded (NT cells): %d x %d x %d cells of %.2f A, %zu exclusion/1-4 corrections\n", ncell_.x,
-              ncell_.y, ncell_.z, box.L.x / ncell_.x, cAtom.size());
+  if (box.tri) {
+    const auto plane=triclinic_planes(box);
+    log_printf("# Nonbonded (triclinic NT cells): %d x %d x %d, plane widths %.2f %.2f %.2f A, %zu exclusion/1-4 corrections\n",
+               ncell_.x,ncell_.y,ncell_.z,plane[0]/ncell_.x,plane[1]/ncell_.y,plane[2]/ncell_.z,cAtom.size());
+  } else
+    log_printf("# Nonbonded (NT cells): %d x %d x %d cells of %.2f A, %zu exclusion/1-4 corrections\n", ncell_.x,
+                ncell_.y, ncell_.z, box.L.x / ncell_.x, cAtom.size());
 }
 
 Nonbonded::~Nonbonded() = default;
@@ -1984,7 +2127,7 @@ void Nonbonded::update_displacement(const float4* pos, bool force, cudaStream_t 
   if (!force && !resetFlag) CUDA_CHECK(cudaMemsetAsync(rebuild_flag(),0,sizeof(int),s));
   const float halfSkin = 0.5f * (p_.pairlist - p_.cutoff);
   const float margin=1e-5f*std::max({box_.L.x,box_.L.y,box_.L.z});
-  const float half=cellAnchor_.size() ? std::max(0.f,halfSkin-margin) : halfSkin;
+  const float half=cellAnchor_.size() || box_.tri ? std::max(0.f,halfSkin-margin) : halfSkin;
   const auto decide=roleTravel_ ? displacement_decide_kernel<true> : displacement_decide_kernel<false>;
   decide<<<blocks_for(n_, 256), 256, 0, s>>>(
       n_, pos, posRef_.data(), atomShift_.data(), cellSlot_.data(), charge_.data(), cellPos_.data(),
@@ -1995,16 +2138,18 @@ void Nonbonded::update_order(const float4* pos, bool force, cudaStream_t s, bool
   if (small_) return;
   const float halfSkin = 0.5f * (p_.pairlist - p_.cutoff);
   const float margin=1e-5f*std::max({box_.L.x,box_.L.y,box_.L.z});
-  const float half=cellAnchor_.size() ? std::max(0.f,halfSkin-margin) : halfSkin;
+  const float half=cellAnchor_.size() || box_.tri ? std::max(0.f,halfSkin-margin) : halfSkin;
   const float4* predictVel=cellAnchor_.size() && (half>0.f || roleTravel_) && !force ? driftVel : nullptr;
   // rehash + bpairs: each kernel returns at once unless the rebuild flag is set (a conditional
   // graph node and grid-stride loops for them were measured slower than these early-exit launches)
   const float3 invEdge = make_float3(ncell_.x / box_.L.x, ncell_.y / box_.L.y, ncell_.z / box_.L.z);
   // Startup, minimization and coordinate wraps always use full stock rehash.
-  const int mode = force ? 0 : refillMode_;
+  // The merged-cell sorter consumes the fractional bin already stored in the key.
+  const int mode = box_.tri ? (!force && refillMode_==1 ? 1 : 2) : force ? 0 : refillMode_;
   auto hash = roleTravel_ ? (mode == 1 ? hash_kernel<1,true> : mode == 2 ? hash_kernel<2,true> : hash_kernel<0,true>) :
                                   (mode == 1 ? hash_kernel<1> : mode == 2 ? hash_kernel<2> : hash_kernel<0>);
   if (role3_.oxygenRows) hash=mode==1?hash_kernel<1,true,true>:mode==2?hash_kernel<2,true,true>:hash_kernel<0,true,true>;
+  if (box_.tri) hash=mode==1 ? hash_kernel<1,false,false,true> : hash_kernel<2,false,false,true>;
   hash<<<blocks_for(n_, 256), 256, 0, s>>>(n_, pos, box_, ncell_, hashCount_.data(), cellAtom_.data(),
                                          atomShift_.data(), posRef_.data(), cellSlot_.data(), atomColumn_.data(), status_.data(),
                                          predictVel, dt*ahead_, half*anchorFrac_, arrivalKeys_.data(), invEdge, cellMorton_,
@@ -2023,10 +2168,13 @@ void Nonbonded::update_order(const float4* pos, bool force, cudaStream_t s, bool
                                                cellMorton_ ? 1 : 0, atomColumn_.data(), exclStart_.data(), excl_.data(), columnFilter_.data(),
                                                posRef_.data(),cellAnchor_.data(),ljRows_,roleSort_==1 || roleSort_==2);
   }
-  if (refillAudit_) audit_refill_kernel<<<blocks_for(n_,256),256,0,s>>>(n_,nCells_,ncell_,box_,invEdge,
-      cellMorton_,pos,posRef_.data(),atomShift_.data(),cellCount_.data(),cellAtom_.data(),cellSlot_.data(),
-      cellPos_.data(),cellAnchor_.data(),charge_.data(),type_.data(),cellType_.data(),atomColumn_.data(),
-      exclStart_.data(),excl_.data(),columnFilter_.data(),status_.data(),ljRows_,roleSort_==1 || roleSort_==2);
+  if (refillAudit_) {
+    const auto audit=box_.tri ? audit_refill_kernel<true> : audit_refill_kernel<false>;
+    audit<<<blocks_for(n_,256),256,0,s>>>(n_,nCells_,ncell_,box_,invEdge,
+        cellMorton_,pos,posRef_.data(),atomShift_.data(),cellCount_.data(),cellAtom_.data(),cellSlot_.data(),
+        cellPos_.data(),cellAnchor_.data(),charge_.data(),type_.data(),cellType_.data(),atomColumn_.data(),
+        exclStart_.data(),excl_.data(),columnFilter_.data(),status_.data(),ljRows_,roleSort_==1 || roleSort_==2);
+  }
   if (withPairs) build_pairs(s);
   CUDA_CHECK_LAUNCH();
   if (force && builds_ == 0) {  // first build: check right away
@@ -2040,7 +2188,15 @@ using PairKernelPtr = decltype(&pair_kernel<false,true,true,true>);
 // The pair-kernel instantiation for these settings; X = Ext (see interact).
 template <bool X>
 static PairKernelPtr choose_pair_kernel(const NonbondedParams& P, int nTypes, bool withEnergy, bool fuse,
-                                        bool shortCoulomb, bool homeCenter) {
+                                        bool shortCoulomb, bool homeCenter, bool tri) {
+  if (tri) {
+#define PKT(E,SWITCH,LJS) pair_kernel<E,false,SWITCH,LJS,false,false,false,false,X,false,false,false,false,true>
+#define PK(E,SWITCH) (nTypes<=kMaxSharedTypes ? PKT(E,SWITCH,true) : PKT(E,SWITCH,false))
+    return P.switching ? (withEnergy ? PK(true,true) : PK(false,true))
+                       : (withEnergy ? PK(true,false) : PK(false,false));
+#undef PK
+#undef PKT
+  }
 #define PK(E,ESP,SWITCH) (nTypes <= kMaxSharedTypes ? pair_kernel<E,ESP,SWITCH,true,false,false,false,false,X> : pair_kernel<E,ESP,SWITCH,false,false,false,false,false,X>)
   PairKernelPtr pk = P.esp ? (P.switching ? (withEnergy ? PK(true,true,true) : PK(false,true,true))
                                       : (withEnergy ? PK(true,true,false) : PK(false,true,false)))
@@ -2086,8 +2242,8 @@ void Nonbonded::compute(const float4* pos, float3* force, double* energy, bool w
   size_t ljBytes = nTypes_ <= kMaxSharedTypes ? sizeof(float2) * nTypes_ * nTypes_ : 0;
   // the kernel's OpenMM-switch (swPoly) / LJ-PME paths, as set_kernel_params sets them
   const bool ext = (p_.switching && p_.openmmSwitch) || p_.ljpmeBeta > 0.f;
-  PairKernelPtr pk = ext ? choose_pair_kernel<true>(p_, nTypes_, withEnergy, fuse, shortCoulomb_, homeCenter_.size())
-                         : choose_pair_kernel<false>(p_, nTypes_, withEnergy, fuse, shortCoulomb_, homeCenter_.size());
+  PairKernelPtr pk = ext ? choose_pair_kernel<true>(p_, nTypes_, withEnergy, fuse, shortCoulomb_, homeCenter_.size(), box_.tri)
+                         : choose_pair_kernel<false>(p_, nTypes_, withEnergy, fuse, shortCoulomb_, homeCenter_.size(), box_.tri);
   const bool triangle=!withEnergy && useTriangle_[fuse];
   if (!withEnergy && p_.esp && p_.switching && nTypes_<=kMaxSharedTypes) {
     const bool tensor=fuse && homeCenter_.size();

@@ -38,7 +38,7 @@ struct NonbondedParams {
   float sharedAlpha = 0.f;
   float ljpmeBeta = 0.f;     // > 0: LJ-PME direct space (geometric dispersion correction; LJ not switched)
   float rfDielectric = 0.f;  // > 0 with alpha == 0: OpenMM's reaction field (CutoffPeriodic) instead of plain truncation
-  bool allPairs = false;     // non-periodic system: all-pairs kernel regardless of the box
+  bool allPairs = false;     // force the all-pairs kernel regardless of the box
   bool allowBlackwellTensor = false;  // allow automatic tensor lists for the rigid-water role plan
 };
 
@@ -100,10 +100,7 @@ class Nonbonded {
   int force_stride() const { return small_ ? n_ : nCells_ * kCellCap; }
   bool small() const { return small_; }
   // whether a box fits the cell grid (>= 5 cells per axis); otherwise the small-box all-pairs kernel is used
-  static bool fits_cell_grid(const Box& box, float pairlist, float minCellEdge) {
-    const float e = pairlist / 2 > minCellEdge ? pairlist / 2 : minCellEdge;
-    return !box.tri && box.L.x < 5000.f && box.L.x / e >= 5.f && box.L.y / e >= 5.f && box.L.z / e >= 5.f;  // triclinic: all pairs
-  }
+  static bool fits_cell_grid(const Box& box, float pairlist, float minCellEdge);
   const int* force_slots() const { return cellSlot_.data(); }
   void compute(const float4* pos, float3* force, double* energy, bool withEnergy, cudaStream_t s, bool needsLists = false, bool bufferCleared = false);
   long builds() const { return builds_; }

@@ -105,7 +105,7 @@ class Simulation {
   cudaEvent_t dispFork_ = nullptr, dispJoin_ = nullptr;
   bool dispLaunched_ = false;
   double dispersionCoefficient_ = 0;  // long-range dispersion correction: energy = coefficient / volume
-  bool smallBox_ = false;       // all-pairs direct space + B-spline Coulomb PME (in disp_)
+  bool smallBox_ = false;       // all-pairs direct space
   bool bmeshOpenmm_ = false;    // Coulomb mesh as OpenMM (small boxes, or pmemode openmm)
   double systemPmeTolerance_ = 5e-4, systemPmeAlpha_ = 0;  // OpenMM's PME settings (or those of an OpenMM system)
   std::array<int, 3> systemPmeGrid_{0, 0, 0};  // this step's dispersion mesh was started right after the drift
