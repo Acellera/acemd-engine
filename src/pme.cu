@@ -231,6 +231,10 @@ __device__ __forceinline__ int wrap_index(int m, int k) {
   return m < 0 ? m + k : m;
 }
 
+__device__ __forceinline__ int wrap_one_image(int m, int k) {
+  return m < 0 ? m + k : (m >= k ? m - k : m);
+}
+
 // One block per brick of BR^3 cells: the brick's atoms are spread into a shared-memory tile
 // (P^3 points each) accumulated as 32-bit fixed point (native shared integer atomics; float ones
 // are compare-and-swap loops), then the tile is added to the global grid (global float atomics,
@@ -244,13 +248,15 @@ constexpr float kGridFix = 262144.0f, kInvGridFix = 1.0f / 262144.0f;  // 2^18
 #define SPREAD_PREFIX 0
 #endif
 
-template <int P, int TILE=0, int GRID=0, int BAT=0, bool SI=false>
-__global__ void __launch_bounds__(SPREAD_BLOCK) esp_spread_kernel(CellView cv, int unusedBR, float3 gs, int3 gridShape, int Targ, int zStride, float3 margin,
+template <int P, int TILE=0, int GRID=0, int BAT=0, bool SI=false, bool PROLATE=false>
+__global__ void __launch_bounds__(PROLATE ? 128 : SPREAD_BLOCK) esp_spread_kernel(CellView cv, int unusedBR, float3 gs, int3 gridShape, int Targ, int zStride, float3 margin,
                                                          float* grid, float offset = 0.0f) {
   constexpr int BR=SPREAD_BRICK;
   const int3 K = GRID ? make_int3(GRID, GRID, GRID) : gridShape;
   const int dim3 = GRID ? 2 * (GRID / 2 + 1) : zStride;
   const int T=TILE?TILE:Targ;
+  const int stride = PROLATE ? T + (T % 2 == 0) : T;
+  constexpr int chunk = PROLATE ? 128 : kSpreadChunk;
   const int brick= BAT==2 ? (int)blockIdx.x>>1 : (int)blockIdx.x;
   if constexpr(BAT) {
     const int cos=BAT==2 ? blockIdx.x&1 : blockIdx.y;
@@ -258,12 +264,12 @@ __global__ void __launch_bounds__(SPREAD_BLOCK) esp_spread_kernel(CellView cv, i
     grid+=cos*K.x*K.y*dim3;
   }
   extern __shared__ int itile[];
-  __shared__ float wts[kSpreadChunk][3][P];
-  __shared__ int m0s[kSpreadChunk][3];
-  const int tid = threadIdx.x, nt = SPREAD_BLOCK;
+  __shared__ float wts[chunk][3][P];
+  __shared__ int m0s[chunk][3];
+  const int tid = threadIdx.x, nt = PROLATE ? 128 : SPREAD_BLOCK;
   const int nb[3] = {(cv.nc.x + BR - 1) / BR, (cv.nc.y + BR - 1) / BR, (cv.nc.z + BR - 1) / BR};
   const int br[3] = {brick % nb[0], (brick / nb[0]) % nb[1], brick / (nb[0] * nb[1])};
-  for (int k = tid; k < T * T * T; k += nt) itile[k] = 0;
+  for (int k = tid; k < T * T * stride; k += nt) itile[k] = 0;
   const int Kd[3] = {K.x, K.y, K.z}, ncd[3] = {cv.nc.x, cv.nc.y, cv.nc.z};
   int O[3];
 #pragma unroll
@@ -271,26 +277,25 @@ __global__ void __launch_bounds__(SPREAD_BLOCK) esp_spread_kernel(CellView cv, i
   // Atoms of the whole brick at once (in chunks of kSpreadChunk): per-cell counts and prefix.
   __shared__ int cstart[28], ccell[27];
   constexpr int nsub = BR * BR * BR;  // <= 27
-#if SPREAD_PREFIX
-  if (tid < nsub) {
-    const int c[3] = {br[0] * BR + tid % BR, br[1] * BR + (tid / BR) % BR, br[2] * BR + tid / (BR * BR)};
-    int cnt = 0, cell = 0;
-    if (c[0] < ncd[0] && c[1] < ncd[1] && c[2] < ncd[2]) {
-      cell = c[0] + ncd[0] * (c[1] + ncd[1] * c[2]);
-      cnt = min(cv.count[cell], cv.cap);
-    }
-    int sum = cnt;
+  if constexpr (PROLATE || SPREAD_PREFIX) {
+    if (tid < nsub) {
+      const int c[3] = {br[0] * BR + tid % BR, br[1] * BR + (tid / BR) % BR, br[2] * BR + tid / (BR * BR)};
+      int cnt = 0, cell = 0;
+      if (c[0] < ncd[0] && c[1] < ncd[1] && c[2] < ncd[2]) {
+        cell = c[0] + ncd[0] * (c[1] + ncd[1] * c[2]);
+        cnt = min(cv.count[cell], cv.cap);
+      }
+      int sum = cnt;
 #pragma unroll
-    for (int delta = 1; delta < nsub; delta *= 2) {
-      const int prev = __shfl_up_sync((1u << nsub) - 1, sum, delta);
-      if (tid >= delta) sum += prev;
+      for (int delta = 1; delta < nsub; delta *= 2) {
+        const int prev = __shfl_up_sync((1u << nsub) - 1, sum, delta);
+        if (tid >= delta) sum += prev;
+      }
+      cstart[tid] = sum - cnt;
+      ccell[tid] = cell;
+      if (tid == nsub - 1) cstart[nsub] = sum;
     }
-    cstart[tid] = sum - cnt;
-    ccell[tid] = cell;
-    if (tid == nsub - 1) cstart[nsub] = sum;
-  }
-#else
-  if (tid == 0) {
+  } else if (tid == 0) {
     int acc = 0;
     for (int sub = 0; sub < nsub; ++sub) {
       const int c[3] = {br[0] * BR + sub % BR, br[1] * BR + (sub / BR) % BR, br[2] * BR + sub / (BR * BR)};
@@ -303,11 +308,10 @@ __global__ void __launch_bounds__(SPREAD_BLOCK) esp_spread_kernel(CellView cv, i
     }
     cstart[nsub] = acc;
   }
-#endif
   __syncthreads();
   const int total = cstart[nsub];
-  for (int base = 0; base < total; base += kSpreadChunk) {
-    const int n = min(kSpreadChunk, total - base);
+  for (int base = 0; base < total; base += chunk) {
+    const int n = min(chunk, total - base);
     if (base > 0) __syncthreads();  // previous chunk consumed
     for (int w = tid; w < n * 3; w += nt) {  // one thread per (atom, dimension): P weights, normalised
       const int at = w / 3, d = w - 3 * at, ga = base + at;
@@ -344,7 +348,7 @@ __global__ void __launch_bounds__(SPREAD_BLOCK) esp_spread_kernel(CellView cv, i
 #pragma unroll
       for (int iy = 0; iy < P; ++iy) {
         const float vxy = vx * wts[a][1][iy];
-        int* col = &itile[((m0s[a][0] + ix) * T + (m0s[a][1] + iy)) * T + m0s[a][2]];
+        int* col = &itile[((m0s[a][0] + ix) * T + (m0s[a][1] + iy)) * stride + m0s[a][2]];
 #pragma unroll
         for (int iz = 0; iz < P; ++iz) atomicAdd(col + iz, __float2int_rn(vxy * wz[iz]));
       }
@@ -352,13 +356,23 @@ __global__ void __launch_bounds__(SPREAD_BLOCK) esp_spread_kernel(CellView cv, i
   }
   __syncthreads();
   for (int k = tid; k < T * T * T; k += nt) {
-    const int iv = itile[k];
-    if (iv == 0) continue;
+    int iv;
+    if constexpr (!PROLATE) {
+      iv = itile[k];
+      if (iv == 0) continue;
+    }
     const int ix = k / (T * T), iy = (k / T) % T, iz = k % T;
+    if constexpr (PROLATE) {
+      iv = itile[(ix * T + iy) * stride + iz];
+      if (iv == 0) continue;
+    }
     constexpr bool pow2 = GRID > 0 && (GRID & (GRID - 1)) == 0;
-    const int gx = pow2 ? (O[0] + ix) & (GRID - 1) : wrap_index(O[0] + ix, K.x);
-    const int gy = pow2 ? (O[1] + iy) & (GRID - 1) : wrap_index(O[1] + iy, K.y);
-    const int gz = pow2 ? (O[2] + iz) & (GRID - 1) : wrap_index(O[2] + iz, K.z);
+    const int gx = pow2 ? (O[0] + ix) & (GRID - 1) :
+                   PROLATE ? wrap_one_image(O[0] + ix, K.x) : wrap_index(O[0] + ix, K.x);
+    const int gy = pow2 ? (O[1] + iy) & (GRID - 1) :
+                   PROLATE ? wrap_one_image(O[1] + iy, K.y) : wrap_index(O[1] + iy, K.y);
+    const int gz = pow2 ? (O[2] + iz) & (GRID - 1) :
+                   PROLATE ? wrap_one_image(O[2] + iz, K.z) : wrap_index(O[2] + iz, K.z);
     atomicAdd(&grid[((size_t)gx * K.y + gy) * dim3 + gz], iv * kInvGridFix);
   }
 }
@@ -400,7 +414,7 @@ __global__ void esp_force_kernel(CellView cv, float3 gs, int3 K, int dim3, const
 }
 
 // Densely assign all atoms of a spatially contiguous 2^3-cell brick.
-template<int P, bool POW2=false, int BLOCK=128, bool CACHED_P4=false, int COS=0>
+template<int P, bool POW2=false, int BLOCK=128, bool CACHED_P4=false, int COS=0, int PROLATE_TILE=0>
 __global__ void __launch_bounds__(BLOCK, 512/BLOCK) esp_force_brick_kernel(CellView cv, float3 gs, int3 K, int dim3,
                                            const float* grid, float factor, float3* force, int forceN,
                                            float3 margin={}) {
@@ -423,7 +437,9 @@ __global__ void __launch_bounds__(BLOCK, 512/BLOCK) esp_force_brick_kernel(CellV
   }
   // Pack the bounded brick into one small padded tile when the host's bound fits.
   // A pitch of 11 eliminates the even row-stride pattern of a 10-wide tile.
-  constexpr int T=10, PITCH=11;
+  constexpr bool CACHE = CACHED_P4 || PROLATE_TILE;
+  constexpr int T = PROLATE_TILE ? PROLATE_TILE : 10;
+  constexpr int PITCH = T + (T % 2 == 0);
   static_assert(!CACHED_P4 || (P==4 && POW2));
   extern __shared__ float tile[];
   int ox,oy,oz;
@@ -435,6 +451,17 @@ __global__ void __launch_bounds__(BLOCK, 512/BLOCK) esp_force_brick_kernel(CellV
     for (int k=tid;k<T*T*T;k+=BLOCK) {
       const int x=k/(T*T), y=(k/T)%T, z=k%T;
       tile[(x*T+y)*PITCH+z]=grid[(((ox+x)&31)*32+((oy+y)&31))*34+((oz+z)&31)];
+    }
+  } else if constexpr (PROLATE_TILE) {
+    ox = __float2int_ru((float)(bx * 2) * K.x / cv.nc.x - 0.5f * P - margin.x);
+    oy = __float2int_ru((float)(by * 2) * K.y / cv.nc.y - 0.5f * P - margin.y);
+    oz = __float2int_ru((float)(bz * 2) * K.z / cv.nc.z - 0.5f * P - margin.z);
+    for (int k = tid; k < T * T * T; k += BLOCK) {
+      const int x = k / (T * T), y = (k / T) % T, z = k % T;
+      const int gx = wrap_one_image(ox + x, K.x);
+      const int gy = wrap_one_image(oy + y, K.y);
+      const int gz = wrap_one_image(oz + z, K.z);
+      tile[(x * T + y) * PITCH + z] = grid[((size_t)gx * K.y + gy) * dim3 + gz];
     }
   }
   __syncthreads();
@@ -451,16 +478,16 @@ __global__ void __launch_bounds__(BLOCK, 512/BLOCK) esp_force_brick_kernel(CellV
   float3 f = make_float3(0.0f, 0.0f, 0.0f);
 #pragma unroll
   for (int ix = 0; ix < P; ++ix) {
-    const int gx = CACHED_P4 ? mx+ix-ox : (POW2 ? ((mx + ix) & (K.x - 1)) : wrap_index(mx + ix, K.x));
+    const int gx = CACHE ? mx+ix-ox : (POW2 ? ((mx + ix) & (K.x - 1)) : wrap_index(mx + ix, K.x));
     float tx=0,ty=0,tzz=0;
 #pragma unroll
     for (int iy = 0; iy < P; ++iy) {
-      const int gy=CACHED_P4 ? my+iy-oy : (POW2 ? ((my+iy)&(K.y-1)) : wrap_index(my+iy,K.y));
+      const int gy=CACHE ? my+iy-oy : (POW2 ? ((my+iy)&(K.y-1)) : wrap_index(my+iy,K.y));
       float t=0,tz=0;
-      const float* row = CACHED_P4 ? tile+(gx*T+gy)*PITCH : grid+((size_t)gx*K.y+gy)*dim3;
+      const float* row = CACHE ? tile+(gx*T+gy)*PITCH : grid+((size_t)gx*K.y+gy)*dim3;
 #pragma unroll
       for (int iz = 0; iz < P; ++iz) {
-        const int gz = CACHED_P4 ? mz+iz-oz : (POW2 ? ((mz+iz)&(K.z-1)) : wrap_index(mz+iz,K.z));
+        const int gz = CACHE ? mz+iz-oz : (POW2 ? ((mz+iz)&(K.z-1)) : wrap_index(mz+iz,K.z));
         const float v = row[gz];
         t += wz[iz]*v;
         tz += dz[iz]*v;
@@ -642,8 +669,9 @@ static std::vector<float4> bcc_blend(const std::vector<float>& plus, const std::
 }
 
 Pme::Pme(const std::vector<double>& charge, std::array<int, 3> grid, double alpha, const std::array<double, 3>& box,
-         const EspSplit* esp)
-    : n_((int)charge.size()), K_(grid), dim3_(2 * (grid[2] / 2 + 1)), alpha_(alpha) {
+         const EspSplit* esp, bool optimizeProlate)
+    : n_((int)charge.size()), K_(grid), dim3_(2 * (grid[2] / 2 + 1)), alpha_(alpha),
+      optimizedProlate_(optimizeProlate && esp && !esp->bcc && esp->P >= 4 && esp->P <= 6) {
   if (K_[2] > kMaxK3) fail("PME grid z dimension %d exceeds %d", K_[2], kMaxK3);
   for (int d = 0; d < 3; ++d)
     if (K_[d] < 2 * kOrder) fail("PME grid dimension %d too small", K_[d]);
@@ -847,6 +875,53 @@ void Pme::finish_spread(const CellView& cv, const Box& box, float3* force, cudaS
   finish(cv, box, force, true, nullptr, false, 1.0f, s);
 }
 
+// When T < K, the brick origin lies between -K and K. Adding a local
+// tile index less than T therefore cannot cross more than one periodic image.
+static bool one_image_tile(int tile, int3 grid) {
+  return tile < std::min({grid.x, grid.y, grid.z});
+}
+
+template<int P, int T>
+static void launch_prolate_gather(int bricks, CellView cv, float3 gs, int3 K, int pitch,
+                                  const float* grid, float scale, float3* force, int n,
+                                  float3 margin, cudaStream_t stream) {
+  constexpr int bytes = T * T * (T + (T % 2 == 0)) * sizeof(float);
+  constexpr int BLOCK = 128;
+  esp_force_brick_kernel<P, false, BLOCK, false, 0, T><<<bricks, BLOCK, bytes, stream>>>(
+      cv, gs, K, pitch, grid, scale, force, n, margin);
+}
+
+template<int P>
+static void launch_prolate_gather(int tile, int bricks, CellView cv, float3 gs, int3 K, int pitch,
+                                  const float* grid, float scale, float3* force, int n,
+                                  float3 margin, cudaStream_t stream) {
+#define PROLATE_GATHER(T) case T: launch_prolate_gather<P, T>(bricks,cv, gs, K, pitch, grid, scale, force, n, margin, stream); break
+  switch (tile) {
+    PROLATE_GATHER(8); PROLATE_GATHER(9); PROLATE_GATHER(10); PROLATE_GATHER(11);
+    PROLATE_GATHER(12); PROLATE_GATHER(13); PROLATE_GATHER(14);
+  }
+#undef PROLATE_GATHER
+}
+
+template<int P, int T = 0>
+static void launch_prolate_spread_tile(int tile, int bricks, CellView cv, float3 gs, int3 K, int pitch,
+                                       float3 margin, float* grid, cudaStream_t stream) {
+  const size_t bytes = sizeof(int) * tile * tile * (tile + (tile % 2 == 0));
+  esp_spread_kernel<P, T, 0, 0, false, true><<<bricks, 128, bytes, stream>>>(
+      cv, SPREAD_BRICK, gs, K, tile, pitch, margin, grid);
+}
+
+template<int P>
+static void launch_prolate_spread(int tile, int bricks, CellView cv, float3 gs, int3 K, int pitch,
+                                  float3 margin, float* grid, cudaStream_t stream) {
+  switch (tile) {
+    case 10: launch_prolate_spread_tile<P, 10>(tile, bricks, cv, gs, K, pitch, margin, grid, stream); break;
+    case 11: launch_prolate_spread_tile<P, 11>(tile, bricks, cv, gs, K, pitch, margin, grid, stream); break;
+    case 12: launch_prolate_spread_tile<P, 12>(tile, bricks, cv, gs, K, pitch, margin, grid, stream); break;
+    default: launch_prolate_spread_tile<P>(tile, bricks, cv, gs, K, pitch, margin, grid, stream); break;
+  }
+}
+
 void Pme::spread(const CellView& cv, const Box& box, cudaStream_t s, bool gridCleared, const int* rebuild, bool onRebuild) {
   int3 K = make_int3(K_[0], K_[1], K_[2]);
   if (espP_) {
@@ -888,6 +963,12 @@ void Pme::spread(const CellView& cv, const Box& box, cudaStream_t s, bool gridCl
       } else {
         esp_spread_kernel<4,0,0><<<nBlocks,SPREAD_BLOCK,smem,s>>>(cv,BR,gs,K,espTile_,dim3_,margin,q,0.0f);
         esp_spread_kernel<4,0,0><<<nBlocks,SPREAD_BLOCK,smem,s>>>(cv,BR,gs,K,espTile_,dim3_,margin,q+n,0.5f);
+      }
+    } else if (optimizedProlate_ && espTile_ <= 14 && one_image_tile(espTile_, K)) {
+      switch (espP_) {
+        case 4: launch_prolate_spread<4>(espTile_,nBlocks,cv,gs,K,dim3_,margin,qarr_.data(),s); break;
+        case 5: launch_prolate_spread<5>(espTile_,nBlocks,cv,gs,K,dim3_,margin,qarr_.data(),s); break;
+        case 6: launch_prolate_spread<6>(espTile_,nBlocks,cv,gs,K,dim3_,margin,qarr_.data(),s); break;
       }
     } else if (grid32 && espP_ == 4 && espTile_ == 10) SPREAD_TILE(4,10,32);
     else if (grid32 && espP_ == 5 && espTile_ == 11) SPREAD_TILE(5,11,32);
@@ -1044,6 +1125,21 @@ void Pme::finish(const CellView& cv, const Box& box, float3* force, bool withFor
       // The phase origin and conservative bound are the same as in spread().
       esp_force_brick_kernel<4,true,64,true><<<b,64,10*10*11*sizeof(float),s>>>(
           cv,gs,K,dim3_,qarr_.data(),forceScale,force,n_,margin);
+      CUDA_CHECK_LAUNCH();
+      return;
+    }
+    const int prolateTile = std::max(8, espTile_);
+    if (optimizedProlate_ && SPREAD_BRICK==2 && prolateTile <= 14 && one_image_tile(prolateTile, K) &&
+        !std::getenv("ACEMD_NO_CACHED_GATHER")) {
+      float3 margin, gridScale;
+      spread_geometry(cv, box, K, espP_, gridScale, margin);
+#define PROLATE_GATHER(P) launch_prolate_gather<P>(prolateTile, b, cv, gs, K, dim3_, qarr_.data(), forceScale, force, n_, margin, s)
+      switch (espP_) {
+        case 4: PROLATE_GATHER(4); break;
+        case 5: PROLATE_GATHER(5); break;
+        case 6: PROLATE_GATHER(6); break;
+      }
+#undef PROLATE_GATHER
       CUDA_CHECK_LAUNCH();
       return;
     }

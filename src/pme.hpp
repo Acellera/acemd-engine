@@ -27,7 +27,7 @@ class Pme {
  public:
   // esp: use the ESP (prolate) split's mesh kernel and self energy instead of the Gaussian ones
   Pme(const std::vector<double>& charge, std::array<int, 3> grid, double alpha, const std::array<double, 3>& box,
-      const EspSplit* esp = nullptr);
+      const EspSplit* esp = nullptr, bool optimizeProlate = false);
   ~Pme();
   Pme(const Pme&) = delete;
   Pme& operator=(const Pme&) = delete;
@@ -71,6 +71,7 @@ class Pme {
   double alpha_, volume_;
   float espYScale_ = 0.0f;  // ESP: y = |m| * 2 pi rc / cs (0 = Gaussian split)
   bool bcc_ = false, bccSI_ = false;
+  const bool optimizedProlate_;
   DeviceBuffer<float4> bccBlend_;
   DeviceBuffer<float2> bccPackedGreen_;
   int bccFFT_ = 0, bccSpread_ = 2, bccGather_ = 3;

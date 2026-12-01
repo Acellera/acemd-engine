@@ -836,7 +836,11 @@ Simulation::Simulation(const EngineInput& in) : cfg_(in.cfg) {
     std::array<int, 3> K = cfg_.pmegrid;
     for (int d = 0; d < 3; ++d)
       if (K[d] <= 0) K[d] = pme_grid_size(boxDims_[d], cfg_.pmegridspacing);
-    pme_ = std::make_unique<Pme>(top_.charge, K, alpha, boxDims_, esp ? &esp_ : nullptr);
+    const bool optimizeProlate = constraints_ && !box_.tri && !top_.charmm && top_.vsites.empty() &&
+                            !cfg_.barostat && !cfg_.ljpme && !cfg_.deterministic && !cfg_.fastmode &&
+                            !in.sys.gb && in.restraints.empty() && in.repulsions.empty() && cfg_.minimize == 0 &&
+                            (cfg_.timestep == 2.0 || cfg_.timestep == 4.0);
+    pme_ = std::make_unique<Pme>(top_.charge, K, alpha, boxDims_, esp ? &esp_ : nullptr, optimizeProlate);
   }
   if (cfg_.ljpme) {
     std::vector<float> c(n_);
