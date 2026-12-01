@@ -489,7 +489,12 @@ Simulation::Simulation(const EngineInput& in) : cfg_(in.cfg) {
   if (!cs.clusters.empty() && cfg_.minimize > 0)
     bondedFull_ = std::make_unique<BondedForces>(n_, top_.bonds, top_.angles, top_.dihedrals);
   if (bondedFull_ && top_.charmm) bondedFull_->set_charmm(top_);
-  if (!cs.clusters.empty()) constraints_ = std::make_unique<Constraints>(cs.clusters, dtAkma, n_);
+  if (!cs.clusters.empty()) {
+    const bool allowSpecializedDrift = cfg_.pme && !box_.tri && !top_.charmm && top_.vsites.empty() && !sys.gb &&
+        !cfg_.barostat && !cfg_.ljpme && !cfg_.fastmode && !cfg_.deterministic && cfg_.minimize == 0 &&
+        in.restraints.empty() && in.repulsions.empty() && (cfg_.timestep == 2.0 || cfg_.timestep == 4.0);
+    constraints_ = std::make_unique<Constraints>(cs.clusters, dtAkma, n_, allowSpecializedDrift);
+  }
   dof_ = 3 * (n_ - (int)top_.vsites.size()) - cs.nConstraints - (cfg_.removeCom ? 3 : 0);
   log_printf("# There are %d degrees of freedom\n", dof_);
 

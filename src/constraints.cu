@@ -416,36 +416,46 @@ __global__ void positions_kernel(KindRanges r, int waterMshake, const Constraint
 
 // The same constrained drift as kick_drift followed by positions(), with each
 // disjoint molecular cluster held locally so no unconstrained intermediate is stored.
+__device__ __forceinline__ float3 drift_normals(unsigned long long atom, const MiddleParams& m) {
+  curandStatePhilox4_32_10_t st;
+  curand_init(m.seed, atom, *m.step * 4ull, &st);
+  const float4 xi = curand_normal4(&st);
+  return make_float3(xi.x, xi.y, xi.z);
+}
+
 __device__ __forceinline__ float3 middle_kick_drift(int a, float4& v, float4 f, float dt, const MiddleParams& m) {
   // full kick, half drift, Ornstein-Uhlenbeck step, half drift (unconstrained); returns the displacement
   const float k = dt * v.w;
   v.x += k * f.x; v.y += k * f.y; v.z += k * f.z;
   const float h = 0.5f * dt;
   float3 d = make_float3(h * v.x, h * v.y, h * v.z);
-  curandStatePhilox4_32_10_t st;
-  curand_init(m.seed, (unsigned long long)a, (*m.step) * 4ull, &st);
-  const float4 xi = curand_normal4(&st);
+  const float3 xi = drift_normals(a, m);
   const float sig = sqrtf((1.0f - m.a * m.a) * m.kT * v.w);
   v.x = m.a * v.x + sig * xi.x; v.y = m.a * v.y + sig * xi.y; v.z = m.a * v.z + sig * xi.z;
   d.x += h * v.x; d.y += h * v.y; d.z += h * v.z;
   return d;
 }
 
-template <int NC, bool W>
+template <int NC, bool W, int WaterMode = 2>
 __device__ __forceinline__ void constrain_cluster(ConstraintCluster& local, int waterMshake, float4* x, const float4* old,
                                                   float4* v, float dt, int* failed) {
   if constexpr (W) {
-    if (waterMshake > 0) mshake_positions<3,true>(local,x,old,v,dt,failed);
-    else if (waterMshake < 0) settle_positions_f64(local,x,old,v,dt,failed);
+    const int water = WaterMode == 2 ? waterMshake : WaterMode;
+    if (water > 0) mshake_positions<3,true>(local,x,old,v,dt,failed);
+    else if (water < 0) settle_positions_f64(local,x,old,v,dt,failed);
     else settle_positions(local,x,old,v,dt,failed);
   } else mshake_positions<NC,false>(local,x,old,v,dt,failed);
 }
 
-template <int NC, bool W>
+// The defaults keep the runtime settings for the general drift kernel.
+template <int NC, bool W, int Middle = -1, int Mixed = -1, int WaterMode = 2>
 __device__ __forceinline__ void drift_cluster(const ConstraintCluster& c, int waterMshake,
                                              float4* pos, float4* posLo, float4* vel, const float4* force,
                                              float dt, int* failed, const MiddleParams& m) {
   constexpr int NA = Layout<NC,W>::kAtoms;
+  const bool middle = Middle < 0 ? m.on : Middle != 0;
+  const bool mixed = Mixed < 0 ? posLo != nullptr : Mixed != 0;
+  const int water = WaterMode == 2 ? waterMshake : WaterMode;
   // Positions in the cluster frame, relative to atom 0's (hi + lo): ~1 A values resolve ~1e-7 A, so the constraint
   // geometry and the displacements keep full float precision (and the mixed-precision lo words enter exactly).
   float4 x[NA], old[NA], v[NA], hi[NA], lo[NA];
@@ -454,45 +464,43 @@ __device__ __forceinline__ void drift_cluster(const ConstraintCluster& c, int wa
   for (int i=0;i<NA;++i) {
     const int a=c.atom[i];
     hi[i]=pos[a];
-    lo[i]=posLo ? posLo[a] : make_float4(0.f,0.f,0.f,0.f);
+    lo[i]=mixed ? posLo[a] : make_float4(0.f,0.f,0.f,0.f);
     v[i]=vel[a];
     const float4 f=force[a];
     local.atom[i]=i;
-    const float k=(m.on ? 1.0f : 0.5f)*dt*v[i].w;  // LangevinMiddle: full kick; velocity Verlet: half kick
+    const float k=(middle ? 1.0f : 0.5f)*dt*v[i].w;  // LangevinMiddle: full kick; velocity Verlet: half kick
     v[i].x+=k*f.x;v[i].y+=k*f.y;v[i].z+=k*f.z;
   }
 #pragma unroll
   for (int i=0;i<NA;++i) {
     old[i]=make_float4((hi[i].x-hi[0].x)+(lo[i].x-lo[0].x), (hi[i].y-hi[0].y)+(lo[i].y-lo[0].y),
                        (hi[i].z-hi[0].z)+(lo[i].z-lo[0].z), hi[i].w);
-    if (!m.on) x[i]=make_float4(old[i].x+dt*v[i].x, old[i].y+dt*v[i].y, old[i].z+dt*v[i].z, old[i].w);
+    if (!middle) x[i]=make_float4(old[i].x+dt*v[i].x, old[i].y+dt*v[i].y, old[i].z+dt*v[i].z, old[i].w);
   }
-  if (m.on) {
+  if (middle) {
     // LangevinMiddle as OpenMM (ReferenceLangevinMiddleDynamics): constrain the kicked velocities, half drift,
     // Ornstein-Uhlenbeck step, half drift, then one position constraint relative to x(t) whose correction / dt is
     // added to the post-O velocity.
     if constexpr (W) {
-      if (waterMshake > 0) mshake_velocities<3,true>(local,old,v,failed);
+      if (water > 0) mshake_velocities<3,true>(local,old,v,failed);
       else settle_velocities(local,old,v,failed);
     } else mshake_velocities<NC,false>(local,old,v,failed);
     const float h=0.5f*dt;
 #pragma unroll
     for (int i=0;i<NA;++i) {
-      curandStatePhilox4_32_10_t st;
-      curand_init(m.seed,(unsigned long long)c.atom[i],(*m.step)*4ull,&st);
-      const float4 xi=curand_normal4(&st);
+      const float3 xi=drift_normals(c.atom[i],m);
       const float4 v1=v[i];
       const float sig=sqrtf((1.0f-m.a*m.a)*m.kT*v[i].w);
       v[i].x=m.a*v1.x+sig*xi.x; v[i].y=m.a*v1.y+sig*xi.y; v[i].z=m.a*v1.z+sig*xi.z;
       x[i]=make_float4(old[i].x+h*(v1.x+v[i].x), old[i].y+h*(v1.y+v[i].y), old[i].z+h*(v1.z+v[i].z), old[i].w);
     }
   }
-  constrain_cluster<NC,W>(local,waterMshake,x,old,v,dt,failed);
+  constrain_cluster<NC,W,WaterMode>(local,waterMshake,x,old,v,dt,failed);
 #pragma unroll
   for (int i=0;i<NA;++i) {
     const int a=c.atom[i];
     const float dx=x[i].x-old[i].x, dy=x[i].y-old[i].y, dz=x[i].z-old[i].z;
-    if (posLo) { ff_add3(hi[i],lo[i],dx,dy,dz); posLo[a]=lo[i]; }
+    if (mixed) { ff_add3(hi[i],lo[i],dx,dy,dz); posLo[a]=lo[i]; }
     else { hi[i].x+=dx; hi[i].y+=dy; hi[i].z+=dz; }
     pos[a]=hi[i];
     vel[a]=v[i];
@@ -531,6 +539,73 @@ __global__ void drift_positions_kernel(KindRanges r, int waterMshake,
     case 2:drift_cluster<2,false>(c,waterMshake,pos,posLo,vel,force,dt,failed,m);break;
     case 3:drift_cluster<3,false>(c,waterMshake,pos,posLo,vel,force,dt,failed,m);break;
     default:drift_cluster<4,false>(c,waterMshake,pos,posLo,vel,force,dt,failed,m);break;
+  }
+}
+
+// These groups take a separate device call so their solver does not increase
+// register pressure in the main kernel.
+template <int NC, bool Middle, bool Mixed>
+__device__ __noinline__ void drift_star(const ConstraintCluster& c, float4* pos, float4* posLo,
+                                       float4* vel, const float4* force, float dt, int* failed,
+                                       const MiddleParams& m) {
+  drift_cluster<NC,false,Middle,Mixed,1>(c,1,pos,posLo,vel,force,dt,failed,m);
+}
+
+template <int NC, bool Middle, bool Mixed>
+__device__ __forceinline__ void drift_star_dispatch(const ConstraintCluster& c, float4* pos, float4* posLo,
+                                                    float4* vel, const float4* force, float dt, int* failed,
+                                                    const MiddleParams& m) {
+  if constexpr (NC >= 3) drift_star<NC,Middle,Mixed>(c,pos,posLo,vel,force,dt,failed,m);
+  else drift_cluster<NC,false,Middle,Mixed,1>(c,1,pos,posLo,vel,force,dt,failed,m);
+}
+
+constexpr int kSpecializedDriftBlock = 256;
+
+template <bool Middle, bool Mixed, int WaterMode>
+__global__ void __launch_bounds__(kSpecializedDriftBlock, 1)
+drift_positions_specialized(KindRanges r, const ConstraintCluster* __restrict__ clusters,
+                            int freeBase, int nFree, const int* __restrict__ freeAtoms,
+                            float4* pos, float4* posLo, float4* vel, const float4* force,
+                            float dt, int* failed, unsigned long long* step, int* resetFlag,
+                            const __grid_constant__ MiddleParams m) {
+  const int t = blockIdx.x * blockDim.x + threadIdx.x;
+  if (t == 0) {
+    if constexpr (!Middle) ++*step;
+    if (resetFlag) *resetFlag = 0;
+  }
+  if (t >= r.first[5]) {
+    if (t < freeBase || t >= freeBase + nFree) return;
+    const int a = freeAtoms[t - freeBase];
+    float4 p = pos[a], v = vel[a];
+    const float4 f = force[a];
+    float3 d;
+    if constexpr (Middle) d = middle_kick_drift(a,v,f,dt,m);
+    else {
+      const float k = .5f * dt * v.w;
+      v.x += k * f.x; v.y += k * f.y; v.z += k * f.z;
+      d = make_float3(dt*v.x,dt*v.y,dt*v.z);
+    }
+    if constexpr (Mixed) {
+      float4 l = posLo[a];
+      ff_add3(p,l,d.x,d.y,d.z);
+      posLo[a] = l;
+    } else {
+      p.x += d.x; p.y += d.y; p.z += d.z;
+    }
+    pos[a] = p;
+    vel[a] = v;
+    return;
+  }
+  const ConstraintCluster& c = clusters[t];
+  if (t < r.first[1]) {
+    drift_cluster<3,true,Middle,Mixed,WaterMode>(c,WaterMode,pos,posLo,vel,force,dt,failed,m);
+    return;
+  }
+  switch (kind_of(r,t)) {
+    case 1: drift_star_dispatch<1,Middle,Mixed>(c,pos,posLo,vel,force,dt,failed,m); break;
+    case 2: drift_star_dispatch<2,Middle,Mixed>(c,pos,posLo,vel,force,dt,failed,m); break;
+    case 3: drift_star_dispatch<3,Middle,Mixed>(c,pos,posLo,vel,force,dt,failed,m); break;
+    default: drift_star_dispatch<4,Middle,Mixed>(c,pos,posLo,vel,force,dt,failed,m); break;
   }
 }
 
@@ -636,7 +711,8 @@ ConstraintSetup setup_constraints_explicit(const Topology& top, const std::vecto
   return cs;
 }
 
-Constraints::Constraints(const std::vector<ConstraintCluster>& clusters, double dtAkma, int natoms)
+Constraints::Constraints(const std::vector<ConstraintCluster>& clusters, double dtAkma, int natoms,
+                         bool allowSpecializedDrift)
     : n_((int)clusters.size()), dt_((float)dtAkma), failed_(1) {
   // Group by kind: water, then hydrogen groups with 1..4 constraints
   std::vector<ConstraintCluster> sorted;
@@ -658,6 +734,21 @@ Constraints::Constraints(const std::vector<ConstraintCluster>& clusters, double 
   {
     const char* ws = std::getenv("ACEMD_WATER_SETTLE");  // unset: M-SHAKE; 2: double-precision SETTLE; else SETTLE
     waterMshake_ = !ws ? 1 : (std::string(ws) == "2" ? -1 : 0);
+  }
+  if (allowSpecializedDrift && waterMshake_ == 1) {
+    // On Ada, use the larger blocks only when the grid can reside on the GPU at once.
+    int device, major, minor;
+    CUDA_CHECK(cudaGetDevice(&device));
+    CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device));
+    CUDA_CHECK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device));
+    if (major == 8 && minor == 9) {
+      int sms, residentBlocks;
+      CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device));
+      CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&residentBlocks,
+          drift_positions_specialized<true,false,1>, kSpecializedDriftBlock, 0));
+      const int threads = ((n_ + 31) & ~31) + (int)freeAtoms.size();
+      specializeDrift_ = blocks_for(threads, kSpecializedDriftBlock) <= sms * residentBlocks;
+    }
   }
   {  // set every time: a process may run several simulations (Python API)
     const char* x = std::getenv("ACEMD_SHAKE_EXTRA");
@@ -683,7 +774,15 @@ void Constraints::kick_drift(float4* pos, float4* posLo, float4* vel, const floa
   for(int k=0;k<6;++k) r.first[k]=first_[k];
   const int fb=(n_+31)&~31;
   const int nf=(int)freeAtoms_.size();
-  const int block=std::getenv("ACEMD_FUSED_BLOCK")?std::atoi(std::getenv("ACEMD_FUSED_BLOCK")):64;
+  const char* fusedBlock = std::getenv("ACEMD_FUSED_BLOCK");
+  if (specializeDrift_ && m.on && !posLo && !fusedBlock) {
+    constexpr int block = kSpecializedDriftBlock;
+    drift_positions_specialized<true,false,1><<<blocks_for(fb+nf,block),block,0,s>>>(
+        r,clusters_.data(),fb,nf,freeAtoms_.data(),pos,posLo,vel,force,dt_,failed_.data(),step,resetFlag,m);
+    CUDA_CHECK_LAUNCH();
+    return;
+  }
+  const int block = fusedBlock ? std::atoi(fusedBlock) : 64;
   drift_positions_kernel<<<blocks_for(fb+nf,block),block,0,s>>>(r,waterMshake_,clusters_.data(),fb,nf,
     freeAtoms_.data(),pos,posLo,vel,force,dt_,failed_.data(),step,resetFlag,m);
   CUDA_CHECK_LAUNCH();

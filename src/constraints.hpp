@@ -34,7 +34,8 @@ ConstraintSetup setup_constraints_explicit(const Topology& top, const std::vecto
 // Hunenberger 2001). Positions and velocities.
 class Constraints {
  public:
-  Constraints(const std::vector<ConstraintCluster>& clusters, double dtAkma, int natoms = 0);
+  Constraints(const std::vector<ConstraintCluster>& clusters, double dtAkma, int natoms = 0,
+              bool allowSpecializedDrift = false);
   // Positions: constrain `pos` (in place) along the bond vectors of `oldPos`; velocities get
   // the constraint displacement / dt.
   void positions(float4* pos, const float4* oldPos, float4* vel, cudaStream_t s);
@@ -53,6 +54,7 @@ class Constraints {
   float dt_;
   int first_[6] = {0, 0, 0, 0, 0, 0};
   int waterMshake_ = 0;  // 1 M-SHAKE, 0 SETTLE, -1 double-precision SETTLE;  // cluster ranges: water, then 1..4 hydrogens
+  bool specializeDrift_ = false;
   DeviceBuffer<ConstraintCluster> clusters_;
   DeviceBuffer<int> failed_;
 };
