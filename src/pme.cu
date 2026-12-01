@@ -231,6 +231,13 @@ __device__ __forceinline__ int wrap_index(int m, int k) {
   return m < 0 ? m + k : m;
 }
 
+// Brick origins and assignment points can cross the adjacent periodic image once.
+template <int N>
+__device__ __forceinline__ int wrap_bcc_index(int i) {
+  if constexpr ((N & (N-1)) == 0) return i & (N-1);
+  return i < 0 ? i + N : (i >= N ? i - N : i);
+}
+
 // One block per brick of BR^3 cells: the brick's atoms are spread into a shared-memory tile
 // (P^3 points each) accumulated as 32-bit fixed point (native shared integer atomics; float ones
 // are compare-and-swap loops), then the tile is added to the global grid (global float atomics,
@@ -778,11 +785,49 @@ static int spread_geometry(const CellView& cv, const Box& box, int3 K, int P,
                     (int)std::ceil((double)BR*K.z/cv.nc.z+2.0*margin.z)});
 }
 
+template <int N, int T>
+static void launch_bcc_spread(int bricks, CellView cv, float3 gs, float3 margin, float* grid,
+                              const int* rebuild, bool onRebuild, cudaStream_t s) {
+  if (!rebuild) bcc_spread_si4<0,false,N,T><<<2*bricks,128,0,s>>>(cv,gs,margin,grid);
+  else if (onRebuild) bcc_spread_si4<1,false,N,T><<<2*bricks,128,0,s>>>(cv,gs,margin,grid,rebuild);
+  else bcc_spread_si4<-1,false,N,T><<<2*bricks,128,0,s>>>(cv,gs,margin,grid,rebuild);
+}
+
+template <int N>
+static void spread_large_bcc(int tile, int bricks, CellView cv, float3 gs, float3 margin, float* grid,
+                             int3 shape, int stride, const int* rebuild, bool onRebuild, cudaStream_t s) {
+  switch (tile) {
+    case 8: launch_bcc_spread<N,8>(bricks,cv,gs,margin,grid,rebuild,onRebuild,s); break;
+    case 9: launch_bcc_spread<N,9>(bricks,cv,gs,margin,grid,rebuild,onRebuild,s); break;
+    case 10: launch_bcc_spread<N,10>(bricks,cv,gs,margin,grid,rebuild,onRebuild,s); break;
+    case 11: launch_bcc_spread<N,11>(bricks,cv,gs,margin,grid,rebuild,onRebuild,s); break;
+    case 12: launch_bcc_spread<N,12>(bricks,cv,gs,margin,grid,rebuild,onRebuild,s); break;
+    default:
+      esp_spread_kernel<4,0,N,2,true><<<2*bricks,SPREAD_BLOCK,sizeof(int)*tile*tile*tile,s>>>(
+          cv,SPREAD_BRICK,gs,shape,tile,stride,margin,grid);
+  }
+}
+
+template <int N>
+static void gather_large_bcc(int tile, int bricks, CellView cv, float3 gs, const float* grid, float scale,
+                             float3* force, int forceN, float3 margin, cudaStream_t s) {
+  if (tile > 12 || std::getenv("ACEMD_NO_CACHED_GATHER"))
+    bcc_gather_kernel<256,true,4,true,false,false,N><<<bricks,256,0,s>>>(cv,gs,grid,scale,force,forceN,margin);
+  else if (tile == 12)
+    bcc_gather_kernel<256,true,4,true,true,false,N,12><<<bricks,256,0,s>>>(cv,gs,grid,scale,force,forceN,margin);
+  else if (tile == 11)
+    bcc_gather_kernel<256,true,4,true,true,false,N,11><<<bricks,256,0,s>>>(cv,gs,grid,scale,force,forceN,margin);
+  else
+    bcc_gather_kernel<256,true,4,true,true,false,N><<<bricks,256,0,s>>>(cv,gs,grid,scale,force,forceN,margin);
+}
+
 bool Pme::supports_guarded_spread(const CellView& cv, const Box& box) const {
-  if (!bcc_ || !bccSI_ || espP_!=4 || bccSpread_!=3 || SPREAD_BRICK!=2 || !SPREAD_CONST_GRID ||
-      K_[0]!=32 || K_[1]!=32 || K_[2]!=32) return false;
+  if (!bcc_ || !bccSI_ || espP_!=4 || bccSpread_!=3 || SPREAD_BRICK!=2 || !SPREAD_CONST_GRID) return false;
+  const int n = K_[0];
+  if ((n!=32 && n!=48 && n!=64) || n!=K_[1] || n!=K_[2]) return false;
   float3 gs, margin;
-  return spread_geometry(cv, box, make_int3(32,32,32), espP_, gs, margin)==10;
+  const int tile = spread_geometry(cv, box, make_int3(n,n,n), espP_, gs, margin);
+  return n==32 ? tile==10 : tile>=8 && tile<=12;
 }
 
 bool Pme::supports_dispersion() const {
@@ -862,6 +907,20 @@ void Pme::spread(const CellView& cv, const Box& box, cudaStream_t s, bool gridCl
       // Deforming retained pair anchors are included in both cosets' tile bound.
       float* q=qarr_.data();const int n=K.x*K.y*dim3_;
       if(bccSI_) {
+        if (K.x==48 || K.x==64) {
+          if (espP_!=4 || BR!=2) fail("large BCC grids require a two-cell exact-moment P4 spread");
+          // The generic path serves explicit spread modes and tiles outside the tuned range.
+          const int tile = bccSpread_==3 && SPREAD_CONST_GRID ? espTile_ : 0;
+          if (tile==0) {
+            esp_spread_kernel<4,0,0,2,true><<<2*nBlocks,SPREAD_BLOCK,smem,s>>>(cv,BR,gs,K,espTile_,dim3_,margin,q);
+          } else if (K.x==48) {
+            spread_large_bcc<48>(tile,nBlocks,cv,gs,margin,q,K,dim3_,rebuild,onRebuild,s);
+          } else {
+            spread_large_bcc<64>(tile,nBlocks,cv,gs,margin,q,K,dim3_,rebuild,onRebuild,s);
+          }
+          CUDA_CHECK_LAUNCH();
+          return;
+        }
         if(!grid32) fail("exact-moment BCC requires a 32-cubed lattice");
 #define BCC_SCATTER(P,T,MODE,GRID) esp_spread_kernel<P,T,32,MODE,true><<<GRID,SPREAD_BLOCK,smem,s>>>(cv,BR,gs,K,espTile_,dim3_,margin,q)
 #define BCC_SCATTER_SELECT(P,T) do { if(bccSpread_==1) BCC_SCATTER(P,T,1,dim3(nBlocks,2)); else BCC_SCATTER(P,T,2,2*nBlocks); } while(0)
@@ -990,6 +1049,13 @@ void Pme::finish(const CellView& cv, const Box& box, float3* force, bool withFor
                                       cv.maxDisplacement*gs.z+8*1.192092896e-7f*K.z);
       float* q=qarr_.data();const int n=K.x*K.y*dim3_;const float scal=0.5f*forceScale;
       if(bccSI_) {
+        if (K.x==48 || K.x==64) {
+          if (espP_!=4 || SPREAD_BRICK!=2) fail("large BCC grids require a two-cell exact-moment P4 gather");
+          if (K.x==48) gather_large_bcc<48>(espTile_,b,cv,gs,q,scal,force,n_,margin,s);
+          else gather_large_bcc<64>(espTile_,b,cv,gs,q,scal,force,n_,margin,s);
+          CUDA_CHECK_LAUNCH();
+          return;
+        }
         if(K.x!=32 || K.y!=32 || K.z!=32 || SPREAD_BRICK!=2) fail("exact-moment BCC requires the 32-cubed two-cell gather");
         if(espP_==4 && espTile_<=10 && bccGatherProbe_) {
           cudaStreamCaptureStatus status;

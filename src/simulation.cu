@@ -654,13 +654,12 @@ Simulation::Simulation(const EngineInput& in) : cfg_(in.cfg) {
     const char* cutoffOverride = std::getenv("ACEMD_ELECTRO_CUTOFF");
     const double electroCut = cutoffOverride ? std::stod(cutoffOverride) : cfg_.cutoff;
     if (!(electroCut > 0.0 && electroCut <= cfg_.cutoff)) fail("electrostatic cutoff must be in (0, cutoff]");
-    // BCC: two 32^3 cosets whose near split and influence are fitted at setup for this box and the topology's rigid
+    // BCC: two cosets whose near split and influence are fitted at setup for this box and the topology's rigid
     // water (bcc_ortho.cpp, from ants_swarm; no coordinates or forces enter). Automatic: the shortest Coulomb cutoff,
     // from 2.42 x the coarsest grid spacing up in two 10% steps, whose model force RMS is within 0.009 kcal/mol/A, for
     // water-rich boxes of moderate aspect only. LJ-PME (one cutoff) and bccratio > 0 fit a fixed cutoff. Else ESP.
     const auto [lo, hi] = std::minmax_element(boxDims_.begin(), boxDims_.end());
     if (cfg_.bccmesh && !cutoffOverride && cfg_.cutoff <= kBccMaxCutoff + 1e-9) {
-      const double hmin = *lo / 32, hmax = *hi / 32;
       const double q2 = std::inner_product(top_.charge.begin(), top_.charge.end(), top_.charge.begin(), 0.0);
       double qw2 = 0, oh = 0, hh = 0;  // charge-square weighted rigid three-site water geometry
       for (const auto& g : cs.clusters) if (g.isWater) {
@@ -673,20 +672,51 @@ Simulation::Simulation(const EngineInput& in) : cfg_(in.cfg) {
       }
       const double w = q2 > 0 ? std::min(1., qw2 / q2) : 0.;
       const double roh = qw2 > 0 ? oh / qw2 : .9572, rhh = qw2 > 0 ? hh / qw2 : 1.5139006545273224;
+      const bool waterRich = qw2 > 0 && qw2 >= .80 * q2;
+      // Reuse the feature guard for the validated rigid-water integration path.
+      const bool largeMesh = np.allowBlackwellTensor && !cfg_.ljpme && cfg_.bccratio <= 0 &&
+                             cfg_.switching && top_.nLjTypes <= 32 && waterRich && *hi <= 1.45 * *lo;
+      int requestedN = 0;
+      if (const char* value = std::getenv("ACEMD_BCC_N")) {
+        const std::string option(value);
+        if (option == "32") requestedN = 32;
+        else if (option == "48") requestedN = 48;
+        else if (option == "64") requestedN = 64;
+        else fail("ACEMD_BCC_N must be 32, 48, or 64");
+      }
+      const double hmaxLimit = env_num("ACEMD_BCC_HMAX", 2.9);
+      int meshN = 32;
+      if (requestedN > 32) {
+        // A finer diagnostic grid may go below the automatic spacing range.
+        if (!largeMesh || *lo / requestedN < 1.5 || *hi / requestedN > hmaxLimit)
+          fail("ACEMD_BCC_N=%d is outside the large BCC grid domain", requestedN);
+        meshN = requestedN;
+      } else if (requestedN == 0 && largeMesh && *hi / 32 > hmaxLimit) {
+        for (int n : {48, 64}) {
+          if (*hi / n <= hmaxLimit && *lo / n >= 1.75) {
+            meshN = n;
+            break;
+          }
+        }
+      }
+      const double hmin = *lo / meshN, hmax = *hi / meshN;
       // composed near split (with the force budget, or fastmode) only where the measured kernels use it (switched LJ,
       // packable types); an explicit bccratio without fastmode keeps the unrestricted fit
       const bool formFit = (cfg_.fastmode || cfg_.bccratio <= 0) && cfg_.switching && top_.nLjTypes <= 32 && q2 > 0;
-      const double squareBudget = formFit ? .009 * std::sqrt(n_) / (kCoulomb * q2) : 0.;
-      auto fit = [&](double rc) { return make_bcc_ortho(boxDims_, rc, w, 1, w, roh, rhh, squareBudget); };
+      // The widest lattice extends beyond the boxes used to calibrate the original absolute force RMS budget.
+      const double forceBudget = meshN == 64 ? .00225 : .009;
+      const double squareBudget = formFit ? forceBudget * std::sqrt(n_) / (kCoulomb * q2) : 0.;
+      auto fit = [&](double rc) { return make_bcc_ortho(boxDims_, rc, w, 1, w, roh, rhh, squareBudget, meshN); };
       const double fixedCut = cfg_.ljpme ? cfg_.cutoff : std::max(0., cfg_.bccratio) * *hi;
       if (fixedCut > 0) {
         if (fixedCut <= electroCut + 1e-9 && 2 * fixedCut < *lo) esp_ = fit(fixedCut);
-      } else if (hmin >= 1.75 && hmax <= env_num("ACEMD_BCC_HMAX", 2.9) && hmax <= 1.45 * hmin && qw2 > 0 && qw2 >= .80 * q2) {
-        double rc = env_num("ACEMD_BCC_MINRATIO", kBccMinRatio) * *hi;
-        for (int k = 0; k < 3 && rc <= electroCut; ++k) {
+      } else if (hmin >= (requestedN > 32 ? 1.5 : 1.75) && hmax <= hmaxLimit && hmax <= 1.45 * hmin && waterRich) {
+        double rc = env_num("ACEMD_BCC_MINRATIO", 2.42 / meshN) * *hi;
+        const int attempts = meshN == 64 ? 4 : 3;
+        for (int k = 0; k < attempts && rc <= electroCut; ++k) {
           auto trial = fit(rc);
           const double rms = kCoulomb * trial.bccPairForceRms * q2 / std::sqrt(n_);  // a model, not a bound
-          if (std::isfinite(rms) && rms <= .009) {
+          if (std::isfinite(rms) && rms <= forceBudget) {
             esp_ = std::move(trial);
             log_printf("# BCC selection: model force RMS %.6g kcal/mol/A; water charge-square fraction %.4f\n", rms, w);
             break;
@@ -696,6 +726,8 @@ Simulation::Simulation(const EngineInput& in) : cfg_(in.cfg) {
           rc = next;
         }
       }
+      if (!esp_.bcc && requestedN > 32)
+        fail("ACEMD_BCC_N=%d could not meet the BCC force budget", requestedN);
       if (!esp_.bcc && cfg_.bccratio < 0 && !cfg_.ljpme) {
         // automatic: outside the budget model's domain (box size, aspect, water fraction) or budget, a fixed ratio
         // with the unrestricted fit. The domain is that of the earlier ratio (longest edge up to 113 A for a 9 A
@@ -774,7 +806,7 @@ Simulation::Simulation(const EngineInput& in) : cfg_(in.cfg) {
     float edge = 0.7f * np.pairlist;
     if (esp_.bcc)
       for (int d = 0; d < 3; ++d) {
-        const double h = boxDims_[d] / 32.0, emax = 3.0 * h - 0.5 * (np.pairlist - np.cutoff);
+        const double h = boxDims_[d] / esp_.bccN, emax = 3.0 * h - 0.5 * (np.pairlist - np.cutoff);
         const int n = (int)std::ceil(boxDims_[d] / emax - 1e-9);   // cells needed so that L/n <= emax
         edge = std::min(edge, (float)(boxDims_[d] / n));
       }

@@ -2,12 +2,12 @@
 
 // Evaluate both shifted-coset adjoints from one brick load / one force store.
 // D: also gather the LJ-PME dispersion potential (gridD) for the coefficients coef, with the same weights.
-template<int BLOCK, bool PAIRED, int P=4, bool SI=false, bool CACHE=true, bool D=false>
+template<int BLOCK, bool PAIRED, int P=4, bool SI=false, bool CACHE=true, bool D=false, int N=32, int T=10>
 __global__ void __launch_bounds__(BLOCK, 512/BLOCK)
 bcc_gather_kernel(CellView cv, float3 gs, const float* __restrict__ grid,
                   float factor, float3* __restrict__ force,int forceN,float3 margin,
                   const float* __restrict__ gridD=nullptr,const float* __restrict__ coef=nullptr) {
-  constexpr int T=10,S=11,VOLUME=CACHE?T*T*S:1,N=32,RN=N*N*34;
+  constexpr int S=T|1,VOLUME=CACHE?T*T*S:1,RS=2*(N/2+1),RN=N*N*RS;
   __shared__ int cstart[9],ccell[8],origin[2][3];
   __shared__ float tile[2][VOLUME];
   __shared__ float tileD[D?2:1][D?VOLUME:1];
@@ -38,7 +38,7 @@ bcc_gather_kernel(CellView cv, float3 gs, const float* __restrict__ grid,
   for(int k=tid;k<2*T*T*T;k+=BLOCK){
     const int c=k/(T*T*T), h=k%(T*T*T),x=h/(T*T),y=(h/T)%T,z=h%T;
     const int ox=origin[c][0],oy=origin[c][1],oz=origin[c][2];
-    const int g=c*RN+(((ox+x)&31)*32+((oy+y)&31))*34+((oz+z)&31);
+    const int g=c*RN+(wrap_bcc_index<N>(ox+x)*N+wrap_bcc_index<N>(oy+y))*RS+wrap_bcc_index<N>(oz+z);
     tile[c][(x*T+y)*S+z]=grid[g];
     if constexpr(D) tileD[c][(x*T+y)*S+z]=gridD[g];
   }
@@ -74,10 +74,10 @@ bcc_gather_kernel(CellView cv, float3 gs, const float* __restrict__ grid,
 #pragma unroll
         for(int iy=0;iy<P;++iy){
           const float* q=CACHE?tile[c]+((mx+ix)*T+my+iy)*S+mz:
-              grid+c*RN+(((mx+ix)&31)*32+((my+iy)&31))*34;
+              grid+c*RN+(wrap_bcc_index<N>(mx+ix)*N+wrap_bcc_index<N>(my+iy))*RS;
           float t=0,tz=0;
 #pragma unroll
-          for(int iz=0;iz<P;++iz){const float v=q[CACHE?iz:((mz+iz)&31)];t+=wz[iz]*v;tz+=dz[iz]*v;}
+          for(int iz=0;iz<P;++iz){const float v=q[CACHE?iz:wrap_bcc_index<N>(mz+iz)];t+=wz[iz]*v;tz+=dz[iz]*v;}
           tx+=wy[iy]*t;ty+=dy[iy]*t;tzz+=wy[iy]*tz;
           if constexpr(D && CACHE) {
             const float* qd=tileD[c]+((mx+ix)*T+my+iy)*S+mz;
