@@ -75,8 +75,8 @@ c++ -std=c++17 -O3 -Isrc tests/test_bcc_ortho.cpp src/{prolate,bcc_ortho}.cpp -o
   `RuntimeError`; never `exit()`. One process runs many simulations: no state may carry over between simulations
   (`static` variables, `__constant__`/device pointers set only conditionally). The final state is read back with
   `acemd5_get_state`. C++ writes only outputs (output.csv, restart.chk, .coor/.vel/.xsc, XTC/DCD in `io.cpp`).
-  `Simulation::run()`: CUDA graphs of whole steps (batches of 16 with the BCC mesh), force pieces on several streams,
-  summed in the kick.
+  `Simulation::run()`: CUDA graphs of whole steps, force pieces on several streams, summed in the kick.
+  The usual BCC batch has 16 steps. Eligible BCC barostat runs use two batches of 12 between attempts.
 - Meshes: BCC two-coset Ewald (`pme.cu`; near split and influence fitted per box and per the topology's rigid
   water at setup by `bcc_ortho.cpp`; automatic for cutoffs up to 9 A, Coulomb cutoff from 2.42 x the coarsest spacing
   up to a model force budget in water-rich boxes with grid spacing 1.75-2.9 A, else 0.070 x the longest edge for
@@ -120,7 +120,6 @@ speed, and until a feature has a test, leave its code path as it is:
 - CHARMM terms: Urey-Bradley, CMAP, harmonic impropers, NBFIX (tabulated LJ);
 - triclinic boxes, small boxes and non-periodic systems (the all-pairs kernel, B-spline PME);
 - boxes outside the two-mesh scheme (longer than 113 A, elongated), cutoffs other than 9 A;
-- the Monte Carlo barostats (isotropic, anisotropic, membrane);
 - implicit solvent (HCT, OBC1, OBC2);
 - virtual sites (four-site water);
 - minimization;
