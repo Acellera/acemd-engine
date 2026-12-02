@@ -1,3 +1,5 @@
+#include <limits>
+#include <type_traits>
 #define SPREAD_BRICK 2
 #define SPREAD_BLOCK 256
 #define SPREAD_CHUNK 256
@@ -808,6 +810,164 @@ static int spread_geometry(const CellView& cv, const Box& box, int3 K, int P,
                     (int)std::ceil((double)BR*K.z/cv.nc.z+2.0*margin.z)});
 }
 
+static RectangularBccBrick rectangular_brick(int3 cells, int3 nc, int3 grid, float3 margin) {
+  const auto edge = [](int width, int n, int k, float m) { return 4 + int(std::ceil(width * double(k) / n + 2.0 * m)); };
+  const int3 tile = make_int3(edge(cells.x, nc.x, grid.x, margin.x), edge(cells.y, nc.y, grid.y, margin.y),
+                            edge(cells.z, nc.z, grid.z, margin.z));
+  if (tile.x > grid.x || tile.y > grid.y || tile.z > grid.z || std::max({tile.x, tile.y, tile.z}) > 64) return {};
+  const int pitch = tile.z | 1;
+  return {cells, tile, tile.x * tile.y * pitch, pitch,
+          (65536 + tile.y - 1) / tile.y, (65536 + pitch - 1) / pitch};
+}
+
+static RectangularBccLaunch rectangular_plan(const void* kernel, RectangularBccBrick b, int3 nc, int threads, bool spread) {
+  const int x = (spread ? 2 : 1) * blocks_for(nc.x, b.cells.x);
+  return {b, dim3(x, blocks_for(nc.y, b.cells.y), blocks_for(nc.z, b.cells.z)), kernel,
+          threads, size_t(spread ? 1 : 2) * b.points * sizeof(int)};
+}
+
+static int rectangular_blocks(const RectangularBccLaunch& p) { return p.grid.x * p.grid.y * p.grid.z; }
+static int rectangular_volume(const RectangularBccBrick& b) { return b.tile.x * b.tile.y * b.tile.z; }
+
+static int rectangular_residency(const RectangularBccLaunch& p, const cudaDeviceProp& device) {
+  cudaFuncAttributes attr{};
+  CUDA_CHECK(cudaFuncGetAttributes(&attr, p.kernel));
+  if (p.shared + attr.sharedSizeBytes > device.sharedMemPerBlock) return 0;
+  int active;
+  CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&active, p.kernel, p.threads, p.shared));
+  return active;
+}
+
+// A phase sample is at most half an interval away. Bound the exact-moment
+// window between samples by its largest derivative and allow for FP32 rounding.
+static int rectangular_safe_atoms(const std::vector<double>& charges, const std::vector<float>& w) {
+  if (w.size() != 5) return 0;
+  const double v = w[0], a = .125 - .75 * v, b = .25 * v - .125;
+  const double ga = std::abs(w[1]) + std::abs(w[3]), et = std::abs(w[2]) + std::abs(w[4]);
+  const double srDerivative = 8 * ga + 4 * std::abs(w[3]) + .5;
+  const double tpBound = et + std::abs(a) + std::abs(b);
+  const double trDerivative = 2 * tpBound + 8 * et + 4 * (std::abs(w[4]) + std::abs(b));
+  const double derivative = 1 + 1.5 * (srDerivative + trDerivative);
+  double maximum = 0;
+  constexpr int intervals = 1024;
+  for (int i = 0; i <= intervals; ++i) {
+    const double t = double(i) / intervals, x = 2 * t - 1, r = x * x, h = (1 - r) * (1 - r);
+    const double sr = h * (w[1] + r * w[3]) + .5 * (t * (t - 1) + v);
+    const double tr = x * (h * (w[2] + r * w[4]) + b * r + a);
+    const double am = .5 * (sr + tr), dp = .5 * (sr - tr);
+    maximum = std::max({maximum, std::abs(am), std::abs(dp), std::abs(1-t-2*am+dp), std::abs(t+am-2*dp)});
+  }
+  constexpr double roundoff = 1024 * std::numeric_limits<float>::epsilon();
+  maximum += derivative * (.5 / intervals + roundoff) + roundoff * (1 + ga + tpBound + std::abs(v));
+  double largest = 0;
+  const double scale = std::sqrt(kCoulomb);
+  for (double q : charges) largest = std::max(largest, std::abs(double(float(q * scale))));
+  const double one = std::ceil(1.001 * largest * kGridFix * maximum * maximum * maximum + 1);
+  const double limit = std::numeric_limits<int>::max();
+  if (!std::isfinite(one) || one > limit || largest * kGridFix > std::numeric_limits<float>::max()) return 0;
+  return int(limit / one);
+}
+
+void Pme::prepare_rectangular(const CellView& cv, const Box& box, const std::vector<double>& charges,
+                              const std::vector<float>& window) {
+  if (!bcc_ || !bccSI_ || espP_ != 4 || K_ == std::array<int,3>{32,32,32} || SPREAD_BRICK != 2) return;
+  int device;
+  cudaDeviceProp properties{};
+  CUDA_CHECK(cudaGetDevice(&device));
+  CUDA_CHECK(cudaGetDeviceProperties(&properties, device));
+  const int sms = properties.multiProcessorCount;
+  const int3 grid = make_int3(K_[0], K_[1], K_[2]);
+  float3 gs, margin;
+  const int extent = std::max(8, spread_geometry(cv, box, grid, 4, gs, margin));
+  const int baseBlocks = blocks_for(cv.nc.x, 2) * blocks_for(cv.nc.y, 2) * blocks_for(cv.nc.z, 2);
+  const int baseWork = baseBlocks * extent * extent * extent;
+
+  {
+    rectangularSafeAtoms_ = rectangular_safe_atoms(charges, window);
+    constexpr int threads = kRectangularSpreadThreads;
+    const void* kernel = reinterpret_cast<const void*>(bcc_spread_rectangular_adaptive);
+    constexpr int maxPoints = 4096;
+    int best = baseWork, resident = 0;
+    if (rectangularSafeAtoms_) for (int x = 2; x <= 4; ++x) for (int y = 2; y <= 4; ++y) for (int z = 2; z <= 4; ++z) {
+      const auto brick = rectangular_brick(make_int3(x,y,z), cv.nc, grid, margin);
+      if (!brick.points || brick.points > maxPoints) continue;
+      const auto p = rectangular_plan(kernel, brick, cv.nc, threads, true);
+      const int blocks = rectangular_blocks(p);
+      if (blocks < sms) continue;
+      const int work = (blocks / 2) * rectangular_volume(brick);
+      if (work >= baseWork || work > best) continue;
+      const int active = rectangular_residency(p, properties);
+      if (!active || (work == best && active <= resident)) continue;
+      best = work;
+      resident = active;
+      rectangularSpread_ = p;
+    }
+    if (rectangularSpread_.kernel) {
+      const auto b = rectangularSpread_.brick;
+      log_printf("# BCC adaptive spread: brick %d x %d x %d, tile %d x %d x %d, %d blocks, %d threads, "
+                 "%zu B shared, %d resident blocks per SM, %d safe atoms\n",
+                 b.cells.x, b.cells.y, b.cells.z, b.tile.x, b.tile.y, b.tile.z, rectangular_blocks(rectangularSpread_),
+                 threads, rectangularSpread_.shared, resident, rectangularSafeAtoms_);
+    }
+  }
+  if (!std::getenv("ACEMD_NO_CACHED_GATHER")) {
+    constexpr int threads = kRectangularGatherThreads;
+    const void* kernel = reinterpret_cast<const void*>(bcc_gather_rectangular_rows);
+    const double population = double(n_) / (cv.nc.x * cv.nc.y * cv.nc.z);
+    double best = std::numeric_limits<double>::infinity();
+    int resident = 0;
+    for (int x = 1; x <= 4; ++x) for (int y = 1; y <= 4; ++y) for (int z = 1; z <= 4; ++z) {
+      const auto brick = rectangular_brick(make_int3(x,y,z), cv.nc, grid, margin);
+      if (!brick.points || brick.tile.z > 16 || brick.points > 4096) continue;
+      const auto p = rectangular_plan(kernel, brick, cv.nc, threads, false);
+      const int blocks = rectangular_blocks(p);
+      if (blocks < sms || blocks * rectangular_volume(brick) > baseWork) continue;
+      const int active = rectangular_residency(p, properties);
+      if (!active) continue;
+      const int busiest = blocks_for(blocks, sms);
+      const int residentWork = std::min(busiest, active);
+      const double atoms = population * x * y * z;
+      const int waves = blocks_for(busiest, active);
+      const double load = 2.0 * rectangular_volume(brick) * busiest / std::min(16, threads / 32 * residentWork);
+      const double adjoint = atoms * busiest / std::min(256, 32 * residentWork);
+      const double cost = load + 25 * adjoint + 8 * waves * std::ceil(atoms / threads);
+      if (cost >= best) continue;
+      best = cost;
+      resident = active;
+      rectangularGather_ = p;
+    }
+    if (rectangularGather_.kernel) {
+      const auto b = rectangularGather_.brick;
+      log_printf("# BCC row gather: brick %d x %d x %d, tile %d x %d x %d, %d blocks, %d threads, "
+                 "%zu B shared, %d resident blocks per SM\n",
+                 b.cells.x, b.cells.y, b.cells.z, b.tile.x, b.tile.y, b.tile.z, rectangular_blocks(rectangularGather_),
+                 threads, rectangularGather_.shared, resident);
+    }
+  }
+}
+
+static void launch_rectangular(const RectangularBccLaunch& plan, cudaStream_t stream, void** args, bool priority) {
+  if (priority) {
+    int normal, high;
+    CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&normal, &high));
+    if (normal != high) {
+      cudaLaunchAttribute attribute{};
+      attribute.id = cudaLaunchAttributePriority;
+      attribute.val.priority = normal;
+      cudaLaunchConfig_t cfg{};
+      cfg.gridDim = plan.grid;
+      cfg.blockDim = dim3(plan.threads);
+      cfg.dynamicSmemBytes = plan.shared;
+      cfg.stream = stream;
+      cfg.attrs = &attribute;
+      cfg.numAttrs = 1;
+      CUDA_CHECK(cudaLaunchKernelExC(&cfg, plan.kernel, args));
+      return;
+    }
+  }
+  CUDA_CHECK(cudaLaunchKernel(plan.kernel, plan.grid, dim3(plan.threads), args, plan.shared, stream));
+}
+
 bool Pme::supports_guarded_spread(const CellView& cv, const Box& box) const {
   if (!bcc_ || !bccSI_ || espP_!=4 || bccSpread_!=3 || SPREAD_BRICK!=2 || !SPREAD_CONST_GRID ||
       K_[0]!=32 || K_[1]!=32 || K_[2]!=32) return false;
@@ -893,7 +1053,13 @@ void Pme::spread(const CellView& cv, const Box& box, cudaStream_t s, bool gridCl
       float* q=qarr_.data();const int n=K.x*K.y*dim3_;
       if (bccSI_ && !(K.x==32 && K.y==32 && K.z==32)) {
         if (espP_!=4 || SPREAD_BRICK!=2) fail("rectangular BCC requires the two-cell P4 brick");
-        if (!launch_rectangular_tile(espTile_,K,[&](auto tile) {
+        if (rectangularSpread_.kernel && !rebuild) {
+          auto cells = cv;
+          auto brick = rectangularSpread_.brick;
+          int pitch = dim3_, safe = rectangularSafeAtoms_;
+          void* args[] = {&cells, &gs, &margin, &K, &pitch, &brick, &safe, &q};
+          launch_rectangular(rectangularSpread_, s, args, false);
+        } else if (!launch_rectangular_tile(espTile_,K,[&](auto tile) {
           bcc_spread_rectangular<tile.value><<<2*nBlocks,128,0,s>>>(cv,gs,margin,K,dim3_,q);
         })) {
           esp_spread_kernel<4,0,0,2,true><<<2*nBlocks,SPREAD_BLOCK,smem,s>>>(cv,BR,gs,K,espTile_,dim3_,margin,q);
@@ -1027,7 +1193,15 @@ void Pme::finish(const CellView& cv, const Box& box, float3* force, bool withFor
                                       cv.maxDisplacement*gs.z+8*1.192092896e-7f*K.z);
       float* q=qarr_.data();const int n=K.x*K.y*dim3_;const float scal=0.5f*forceScale;
       if (bccSI_ && !(K.x==32 && K.y==32 && K.z==32)) {
-        if (std::getenv("ACEMD_NO_CACHED_GATHER") || !launch_rectangular_tile(espTile_,K,[&](auto tile) {
+        auto cells = cv;
+        auto gridScale = gs, tileMargin = margin;
+        auto factor = scal;
+        int pitch = dim3_, stride = n_;
+        if (rectangularGather_.kernel && !std::getenv("ACEMD_NO_CACHED_GATHER")) {
+          auto brick = rectangularGather_.brick;
+          void* args[] = {&cells, &gridScale, &tileMargin, &K, &pitch, &brick, &q, &factor, &force, &stride};
+          launch_rectangular(rectangularGather_, s, args, true);
+        } else if (std::getenv("ACEMD_NO_CACHED_GATHER") || !launch_rectangular_tile(espTile_,K,[&](auto tile) {
           bcc_gather_rectangular<tile.value><<<b,256,0,s>>>(cv,gs,margin,K,dim3_,q,scal,force,n_);
         })) {
           bcc_gather_rectangular<0><<<b,256,0,s>>>(cv,gs,margin,K,dim3_,q,scal,force,n_);

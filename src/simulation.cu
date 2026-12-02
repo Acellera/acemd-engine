@@ -901,6 +901,8 @@ Simulation::Simulation(const EngineInput& in) : cfg_(in.cfg) {
     for (int d = 0; d < 3; ++d)
       if (K[d] <= 0) K[d] = pme_grid_size(boxDims_[d], cfg_.pmegridspacing);
     pme_ = std::make_unique<Pme>(top_.charge, K, alpha, boxDims_, esp ? &esp_ : nullptr);
+    if (esp_.bcc && K != std::array<int,3>{32,32,32} && !cfg_.barostat && !cfg_.deterministic && !cfg_.ljpme)
+      pme_->prepare_rectangular(nonbonded_->cells(), box_, top_.charge, esp_.bccSI);
   }
   if (cfg_.ljpme) {
     std::vector<float> c(n_);

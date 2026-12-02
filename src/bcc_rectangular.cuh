@@ -176,3 +176,192 @@ bool launch_rectangular_tile(int extent, int3 grid, Launch launch) {
   }
   return true;
 }
+
+struct RectangularCells {
+  int starts[65], slots[64];
+
+  __device__ __forceinline__ void load(CellView cv, int3 first, int3 cells) {
+    const int lane = threadIdx.x;
+    if (lane >= 32) return;
+    const int size = cells.x * cells.y * cells.z;
+    // The numerator is at most 63 and the cell edge is in [1,4].
+    const auto quotient = [](int i, int d) { return d == 3 ? (86 * i) >> 8 : i >> (d >> 1); };
+    const auto count = [&](int i) {
+      if (i >= size) return 0;
+      const int yz = quotient(i, cells.x), z = quotient(yz, cells.y);
+      const int x = first.x + i - yz * cells.x, y = first.y + yz - z * cells.y;
+      if (x >= cv.nc.x || y >= cv.nc.y || first.z + z >= cv.nc.z) return 0;
+      const int cell = x + cv.nc.x * (y + cv.nc.y * (first.z + z));
+      slots[i] = cell * cv.cap;
+      return min(cv.count[cell], cv.cap);
+    };
+    const int left = count(lane), right = count(lane + 32);
+    int a = left, b = right;
+#pragma unroll
+    for (int step = 1; step < 32; step *= 2) {
+      const int x = __shfl_up_sync(0xffffffffu, a, step), y = __shfl_up_sync(0xffffffffu, b, step);
+      if (lane >= step) { a += x; b += y; }
+    }
+    const int firstTotal = __shfl_sync(0xffffffffu, a, 31);
+    starts[lane] = a - left;
+    starts[lane + 32] = firstTotal + b - right;
+    if (lane == 31) starts[64] = firstTotal + b;
+  }
+
+  __device__ __forceinline__ int slot(int rank) const {
+    int cell = 0;
+#pragma unroll
+    for (int step = 32; step; step /= 2) cell += starts[cell + step] <= rank ? step : 0;
+    return slots[cell] + rank - starts[cell];
+  }
+};
+
+__device__ __forceinline__ int3 rectangular_origin(int3 first, int3 nc, int3 grid, float3 margin, float offset) {
+  return make_int3(__float2int_ru(float(first.x) * grid.x / nc.x - 2.f - offset - margin.x),
+                   __float2int_ru(float(first.y) * grid.y / nc.y - 2.f - offset - margin.y),
+                   __float2int_ru(float(first.z) * grid.z / nc.z - 2.f - offset - margin.z));
+}
+
+__device__ __forceinline__ int3 rectangular_wrap(int3 origin, int3 grid) {
+  return make_int3(wrap_one_image(origin.x, grid.x), wrap_one_image(origin.y, grid.y), wrap_one_image(origin.z, grid.z));
+}
+
+__device__ __forceinline__ int rectangular_point(int3 origin, int3 grid, int pitch, int x, int y, int z) {
+  x += origin.x; y += origin.y; z += origin.z;
+  x -= x >= grid.x ? grid.x : 0;
+  y -= y >= grid.y ? grid.y : 0;
+  z -= z >= grid.z ? grid.z : 0;
+  return (x * grid.y + y) * pitch + z;
+}
+
+constexpr int kRectangularSpreadThreads = 128;
+
+__global__ void __launch_bounds__(kRectangularSpreadThreads)
+bcc_spread_rectangular_adaptive(CellView cv, float3 gs, float3 margin, int3 grid, int pitch,
+                                 RectangularBccBrick brick, int safeAtoms, float* mesh) {
+  constexpr int Block = kRectangularSpreadThreads;
+  const int tid = threadIdx.x, coset = blockIdx.x & 1;
+  const int3 first = make_int3((blockIdx.x >> 1) * brick.cells.x, blockIdx.y * brick.cells.y,
+                               blockIdx.z * brick.cells.z);
+  __shared__ RectangularCells atoms;
+  __shared__ int3 origin, wrapped;
+  extern __shared__ int sums[];
+  const float offset = .5f * coset;
+  if (!tid) {
+    origin = rectangular_origin(first, cv.nc, grid, margin, offset);
+    wrapped = rectangular_wrap(origin, grid);
+  }
+  atoms.load(cv, first, brick.cells);
+  __syncthreads();
+  mesh += coset * grid.x * grid.y * pitch;
+  const int total = atoms.starts[64];
+  for (int begin = 0; begin < total;) {
+    const int end = begin + min(total - begin, safeAtoms);
+    for (int i = tid; i < brick.points; i += Block) sums[i] = 0;
+    __syncthreads();
+    for (int rank = begin + tid; rank < end; rank += Block) {
+      const float4 p = cv.pos[atoms.slot(rank)];
+      float wx[4], wy[4], wz[4];
+      const int x = si_weights<4,false>(p.x * gs.x - offset, wx, nullptr) - origin.x;
+      const int y = si_weights<4,false>(p.y * gs.y - offset, wy, nullptr) - origin.y;
+      const int z = si_weights<4,false>(p.z * gs.z - offset, wz, nullptr) - origin.z;
+      const float q = p.w * kGridFix;
+#pragma unroll
+      for (int ix = 0; ix < 4; ++ix) {
+        const float qx = wx[ix] * q;
+#pragma unroll
+        for (int iy = 0; iy < 4; ++iy) {
+          const float qxy = qx * wy[iy];
+          int* row = sums + ((x + ix) * brick.tile.y + y + iy) * brick.pitch + z;
+#pragma unroll
+          for (int iz = 0; iz < 4; ++iz) atomicAdd(row + iz, __float2int_rn(qxy * wz[iz]));
+        }
+      }
+    }
+    __syncthreads();
+    for (int i = tid; i < brick.points; i += Block) {
+      const int value = sums[i];
+      if (!value) continue;
+      // For a numerator below 65536 these reciprocals overshoot by at most one.
+      int row = (i * brick.reciprocalZ) >> 16;
+      row -= row * brick.pitch > i;
+      int x = (row * brick.reciprocalY) >> 16;
+      x -= x * brick.tile.y > row;
+      const int y = row - x * brick.tile.y, z = i - row * brick.pitch;
+      const int g = rectangular_point(wrapped, grid, pitch, x, y, z);
+      atomicAdd(mesh + g, value * kInvGridFix);
+    }
+    begin = end;
+    if (begin < total) __syncthreads();
+  }
+}
+
+constexpr int kRectangularGatherThreads = 128;
+
+__global__ void __launch_bounds__(kRectangularGatherThreads, 8)
+bcc_gather_rectangular_rows(CellView cv, float3 gs, float3 margin, int3 grid, int pitch,
+                            RectangularBccBrick brick, const float* __restrict__ mesh, float factor,
+                            float3* __restrict__ force, int forceN) {
+  constexpr int Block = kRectangularGatherThreads;
+  const int tid = threadIdx.x, cosetSize = grid.x * grid.y * pitch;
+  const int3 first = make_int3(blockIdx.x * brick.cells.x, blockIdx.y * brick.cells.y, blockIdx.z * brick.cells.z);
+  __shared__ RectangularCells atoms;
+  __shared__ int3 origin[2], wrapped[2];
+  extern __shared__ float tiles[];
+  if (tid < 2) {
+    origin[tid] = rectangular_origin(first, cv.nc, grid, margin, .5f * tid);
+    wrapped[tid] = rectangular_wrap(origin[tid], grid);
+  }
+  atoms.load(cv, first, brick.cells);
+  __syncthreads();
+  if (!atoms.starts[64]) return;
+  // One group of 16 lanes loads a row. Carry advances the row without division.
+  constexpr int rowStep = Block / 32;
+  const int z = tid & 15, plane = (tid >> 4) & 1;
+  if (z < brick.tile.z) {
+    const int start = tid >> 5, height = brick.tile.y;
+    int x = start >= height, y = start - x * height;
+    for (int row = start; row < brick.tile.x * height; row += rowStep) {
+      tiles[plane * brick.points + row * brick.pitch + z] =
+          mesh[plane * cosetSize + rectangular_point(wrapped[plane], grid, pitch, x, y, z)];
+      y += rowStep;
+      int carry = y >= height;
+      x += carry; y -= carry * height;
+      if constexpr (rowStep > 4) {
+        carry = y >= height;
+        x += carry; y -= carry * height;
+      }
+    }
+  }
+  __syncthreads();
+  for (int rank = tid; rank < atoms.starts[64]; rank += Block) {
+    const int slot = atoms.slot(rank);
+    const float4 p = cv.pos[slot];
+    float3 f{};
+#pragma unroll 1
+    for (int c = 0; c < 2; ++c) {
+      float wx[4], wy[4], wz[4], dx[4], dy[4], dz[4];
+      const float offset = .5f * c;
+      const int mx = si_weights<4,true>(p.x * gs.x - offset, wx, dx) - origin[c].x;
+      const int my = si_weights<4,true>(p.y * gs.y - offset, wy, dy) - origin[c].y;
+      const int mz = si_weights<4,true>(p.z * gs.z - offset, wz, dz) - origin[c].z;
+      const float* root = tiles + c * brick.points + (mx * brick.tile.y + my) * brick.pitch + mz;
+      float3 sum{};
+      for (int ix = 0; ix < 4; ++ix) {
+        float tx = 0, ty = 0, tz = 0;
+#pragma unroll
+        for (int iy = 0; iy < 4; ++iy) {
+          const float* row = root + (ix * brick.tile.y + iy) * brick.pitch;
+          float t = 0, df = 0;
+#pragma unroll
+          for (int iz = 0; iz < 4; ++iz) { t += wz[iz] * row[iz]; df += dz[iz] * row[iz]; }
+          tx += wy[iy] * t; ty += dy[iy] * t; tz += wy[iy] * df;
+        }
+        sum.x += dx[ix] * tx; sum.y += wx[ix] * ty; sum.z += wx[ix] * tz;
+      }
+      f.x += sum.x; f.y += sum.y; f.z += sum.z;
+    }
+    const float q = factor * p.w;
+    soa_store(force, forceN, cv.atom[slot], make_float3((q * f.x) * gs.x, (q * f.y) * gs.y, (q * f.z) * gs.z));
+  }
+}

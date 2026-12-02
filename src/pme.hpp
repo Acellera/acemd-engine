@@ -9,6 +9,19 @@
 
 namespace acemd {
 
+struct RectangularBccBrick {
+  int3 cells, tile;
+  int points, pitch, reciprocalY, reciprocalZ;
+};
+
+struct RectangularBccLaunch {
+  RectangularBccBrick brick{};
+  dim3 grid{};
+  const void* kernel = nullptr;
+  int threads = 0;
+  size_t shared = 0;
+};
+
 // Ewald coefficient such that erfc(alpha * rc) / rc == tolerance (as ACEMD 2 / NAMD).
 double ewald_coefficient(double cutoff, double tolerance);
 // Smallest even 2,3,5,7-smooth size >= ceil(length / spacing).
@@ -43,6 +56,8 @@ class Pme {
   void finish_spread(const CellView& cv, const Box& box, float3* force, cudaStream_t s);
   bool needs_grid_clear() const { return espP_ > 0; }
   void clear_grid(cudaStream_t s) { qarr_.zero(s); if (dispOn_) qarrD_.zero(s); }
+  void prepare_rectangular(const CellView& cv, const Box& box, const std::vector<double>& charges,
+                           const std::vector<float>& window);
   // LJ-PME dispersion in the same BCC pass (same weights; second grid, influence and force term). Only on the
   // production exact-moment 32^3 BCC path (supports_dispersion()). c: per-atom geometric coefficients.
   bool supports_dispersion() const;
@@ -76,6 +91,8 @@ class Pme {
   int bccFFT_ = 0, bccSpread_ = 2, bccGather_ = 3;
   int bccGatherBox_ = 0;
   bool bccGatherProbe_ = false;
+  RectangularBccLaunch rectangularSpread_, rectangularGather_;
+  int rectangularSafeAtoms_ = 0;
   int espP_ = 0;            // ESP prolate mesh window of P points (0 = B-splines)
   int espTile_ = 0;         // edge of the spreading tile
   int espBrick_ = 2;        // cells per spreading block edge (ACEMD_ESP_BRICK)
