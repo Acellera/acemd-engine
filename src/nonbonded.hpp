@@ -40,6 +40,8 @@ struct NonbondedParams {
   float rfDielectric = 0.f;  // > 0 with alpha == 0: OpenMM's reaction field (CutoffPeriodic) instead of plain truncation
   bool allPairs = false;     // non-periodic system: all-pairs kernel regardless of the box
   bool allowBlackwellTensor = false;  // allow automatic tensor lists for the rigid-water role plan
+  bool fuseUnswitched = false;  // force-only list rebuild with equal LJ and Prolate Coulomb cutoffs
+  bool allowProlateRampRoles = false;  // rigid-water role plan with the shared LJ ramp
 };
 
 // ACEMD 2's nonbonded method (force/gridcell, ntnbrlist, nonbonded_nt_*):
