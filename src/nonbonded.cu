@@ -1607,7 +1607,12 @@ Nonbonded::Nonbonded(const Topology& top, const NonbondedParams& p, const Box& b
   // force-only evaluations and kept for energies).
   std::vector<int> cStart(n_ + 1, 0), cRigid(n_, 0), cAtom;
   std::vector<float4> cParam;
-  auto sameBody = [&](int a, int b) { return !rigidBody.empty() && rigidBody[a] >= 0 && rigidBody[a] == rigidBody[b]; };
+  // The virtual-site body tag is for list roles. Keep all existing virtual-site
+  // force corrections and transfer them to the parents as before.
+  auto sameBody = [&](int a, int b) {
+    return !rigidBody.empty() && rigidBody[a] >= 0 && rigidBody[a] == rigidBody[b] &&
+           top.mass[a] > 0. && top.mass[b] > 0.;
+  };
   for (int a = 0; a < n_; ++a) {
     cStart[a] = (int)cAtom.size();
     for (int pass = 0; pass < 2; ++pass) {
@@ -1714,12 +1719,12 @@ Nonbonded::Nonbonded(const Topology& top, const NonbondedParams& p, const Box& b
   if (!roleOpt && !explicitRole3 && !std::getenv("ACEMD_NB_AHEAD") && roleSupported && p_.switching &&
       (tensor || tensorForWaterRoles) &&
       p_.esp && p_.esp->bcc && p_.esp->P==4 && !p_.esp->bccSI.empty() && rigidBody.size()==(size_t)n_) {
-    int nInactive=0,nWaterH=0;
+    int nInactive=0,nWaterQ=0;
     for (int k=0;k<n_;++k) if (!(ljRows_ & (1u<<top.ljType[k]))) {
       ++nInactive;
-      nWaterH += rigidBody[k]>=0 && top.mass[k]<5.0;  // rigid water H (water H is never repartitioned)
+      nWaterQ += rigidBody[k]>=0 && top.mass[k]<5.0;  // water H or its massless charge site
     }
-    autoRole=nWaterH>=n_/2 && nWaterH>=.9*nInactive;
+    autoRole=nWaterQ>=n_/2 && nWaterQ>=.9*nInactive;
   }
   bool tryAuto3 = false;
   if (explicitRole || autoRole) {
