@@ -1724,7 +1724,7 @@ void Nonbonded::set_kernel_params(cudaStream_t stream) {
 }
 
 // Cell stencils with their periodic shifts and (tensor build) cell centres, for the current box_ and ncell_.
-void Nonbonded::setup_geometry() {
+void Nonbonded::setup_geometry(bool useTensor) {
   // Neutral-territory stencils (ntnbr_setup_direct_nbrlists_nt) and their reverse lists
   std::vector<int> sCell(nCells_ * kStencil);
   std::vector<float4> sShift(nCells_ * kStencil);
@@ -1758,14 +1758,6 @@ void Nonbonded::setup_geometry() {
             }
         if (slot != kStencil) fail("internal: NT stencil has %d cells", slot);
       }
-  // Default on the measured Ada architecture. On other Ampere or newer
-  // architectures the conservative builder can be requested explicitly.
-  int device, ccMajor, ccMinor;
-  CUDA_CHECK(cudaGetDevice(&device));
-  CUDA_CHECK(cudaDeviceGetAttribute(&ccMajor,cudaDevAttrComputeCapabilityMajor,device));
-  CUDA_CHECK(cudaDeviceGetAttribute(&ccMinor,cudaDevAttrComputeCapabilityMinor,device));
-  const char* tensorOption=std::getenv("ACEMD_NB_TENSOR");
-  const bool useTensor=ccMajor>=8 && (tensorOption ? std::atoi(tensorOption)>0 : (ccMajor==8 && ccMinor==9));
   if (useTensor) {
     std::vector<float4> centers(nCells_);
     for (int k=0;k<ncell_.z;++k) for(int j=0;j<ncell_.y;++j) for(int i=0;i<ncell_.x;++i) {
@@ -1938,7 +1930,6 @@ Nonbonded::Nonbonded(const Topology& top, const NonbondedParams& p, const Box& b
   }
   nCells_ = ncell_.x * ncell_.y * ncell_.z;
 
-  setup_geometry();
   atomColumn_.resize(n_);
   columnFilter_.resize((size_t)nCells_*kCap);
   std::vector<unsigned int> colBits(nCells_);
@@ -1970,20 +1961,34 @@ Nonbonded::Nonbonded(const Topology& top, const NonbondedParams& p, const Box& b
   const char* role3Opt=std::getenv("ACEMD_NB_ROLE3");
   const bool explicitRole3=role3Opt && std::strcmp(role3Opt,"0")!=0;
   const bool explicitRole=roleOpt && std::strcmp(roleOpt,"0")!=0;
+  int device, ccMajor, ccMinor;
+  CUDA_CHECK(cudaGetDevice(&device));
+  CUDA_CHECK(cudaDeviceGetAttribute(&ccMajor, cudaDevAttrComputeCapabilityMajor, device));
+  CUDA_CHECK(cudaDeviceGetAttribute(&ccMinor, cudaDevAttrComputeCapabilityMinor, device));
+  const char* tensorOption = std::getenv("ACEMD_NB_TENSOR");
+  const bool tensor = ccMajor >= 8 && (tensorOption ? std::atoi(tensorOption) > 0 : ccMajor == 8 && ccMinor == 9);
+  const char* roleSortOption = std::getenv("ACEMD_NB_ROLE_SORT");
+  // On SM 12.0, use tensor lists only with the automatic three-role plan. Its
+  // Coulomb-only rows and shorter LJ lists save work in the force kernel.
+  const bool tensorForWaterRoles = !tensorOption && ccMajor == 12 && ccMinor == 0 && p_.allowBlackwellTensor &&
+                                   cellMorton_ && !roleOpt && !role3Opt && !roleSortOption &&
+                                   !std::getenv("ACEMD_NO_FUSE_REBUILD");
   // Enable the measured policy only for rigid solvent with LJ-inactive H and
   // the tensorized short-Coulomb/BCC path. Nothing here is used to justify
   // coverage: the geometry and displacement certificates below do that.
   const bool roleSupported=shortCoulomb_ && nTypes_<=kMaxSharedTypes;
   bool autoRole=false, considerModel=false;
   int nInactive=0,nWaterH=0;
-  if (!roleOpt && !explicitRole3 && !std::getenv("ACEMD_NB_AHEAD") && roleSupported && p_.switching && homeCenter_.size() &&
+  if (!roleOpt && !explicitRole3 && !std::getenv("ACEMD_NB_AHEAD") && roleSupported && p_.switching &&
+      (tensor || tensorForWaterRoles) &&
       p_.esp && p_.esp->bcc && p_.esp->P==4 && !p_.esp->bccSI.empty() && rigidBody.size()==(size_t)n_) {
     for (int k=0;k<n_;++k) if (!(ljRows_ & (1u<<top.ljType[k]))) {
       ++nInactive;
       nWaterH += rigidBody[k]>=0 && top.mass[k]<5.0;  // rigid water H (water H is never repartitioned)
     }
     autoRole=nWaterH>=n_/2 && nWaterH>=.9*nInactive;
-    considerModel=!autoRole && !role3Opt && p_.modelRole3 && cellMorton_ &&
+    // The modelled plan was validated with tensor lists only (setup_geometry(true) below)
+    considerModel=tensor && !autoRole && !role3Opt && p_.modelRole3 && cellMorton_ &&
                   !std::getenv("ACEMD_NO_FUSE_REBUILD") && nWaterH>=.9*nInactive;
   }
   // Same reciprocal brick bound for both automatic admission policies.
@@ -1993,6 +1998,7 @@ Nonbonded::Nonbonded(const Topology& top, const NonbondedParams& p, const Box& b
     auto axis=[&](int n,float L){return std::ceil(2.0*K/n+2.0*(d*(K/L)+eps));};
     return std::max({axis(ncell_.x,box.L.x),axis(ncell_.y,box.L.y),axis(ncell_.z,box.L.z)});
   };
+  bool tryAuto3 = false;
   if (explicitRole || autoRole) {
     float dq=(.85f/1.5f)*skin, dl=(.5f/1.5f)*skin, aq=2.25f, al=2.25f, clip=.8f;
     char extra;
@@ -2009,7 +2015,9 @@ Nonbonded::Nonbonded(const Topology& top, const NonbondedParams& p, const Box& b
     // may use the inherited dynamically-sized scatter and uncached gather.
     if (explicitRole && !fits)
       fail("role travel requires separate cutoffs, packable LJ types and all 3 guarded radii inside the NT stencil");
-    if (fits && (explicitRole || meshTile(maxD)<=meshTile(maxDisplacement_))) {
+    const bool fitsMesh = fits && (explicitRole || meshTile(maxD) <= meshTile(maxDisplacement_));
+    tryAuto3 = fitsMesh && autoRole && !role3Opt;
+    if (fitsMesh && !tensorForWaterRoles) {
       auto sq=[](float r){return r*r;};
       roleTravel_=true;
       maxDisplacement_=maxD;
@@ -2022,7 +2030,6 @@ Nonbonded::Nonbonded(const Topology& top, const NonbondedParams& p, const Box& b
       log_printf("# List radii QQ/QL/LL %.4f / %.4f / %.4f A\n",rq,rm,rl);
     }
   }
-  const bool tryAuto3 = !role3Opt && autoRole && roleTravel_;
   if (explicitRole3 || tryAuto3 || considerModel) {
     // A type may have the O budget only if all of
     // its atoms are rigid O sites. This avoids any per-atom role storage.
@@ -2097,8 +2104,9 @@ Nonbonded::Nonbonded(const Topology& top, const NonbondedParams& p, const Box& b
                   explicitRole3?"explicit":modelRole3_?"model":"auto",dq,aq,doo,ao,da,aa,clip,oRows);
     }
   }
+  setup_geometry(tensor || (tensorForWaterRoles && tryAuto3 && role3_.oxygenRows));
   if (shortCoulomb_ && nTypes_<=kMaxSharedTypes && cellMorton_) {
-    if (const char* e=std::getenv("ACEMD_NB_ROLE_SORT")) roleSort_=std::clamp(std::atoi(e),0,3);
+    if (roleSortOption) roleSort_=std::clamp(std::atoi(roleSortOption),0,3);
     else if ((tryAuto3 || modelRole3_) && role3_.oxygenRows && homeCenter_.size() && !std::getenv("ACEMD_NO_FUSE_REBUILD")) roleSort_=2;
     if (roleSort_) log_printf("# Alternating LJ-role cell ordering and direct evaluation mode %d\n",roleSort_);
   }
