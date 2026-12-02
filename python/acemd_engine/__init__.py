@@ -231,10 +231,10 @@ def _interpret_gb(values, terms):
 def system_arrays(system):
     """The System's force field in engine units (A, kcal/mol, amu, e, radians) as named arrays.
 
-    Supported: HarmonicBondForce (a second bond force whose pairs are all 1-3 pairs of angles is CHARMM's
-    Urey-Bradley), HarmonicAngleForce, PeriodicTorsionForce, CMAPTorsionForce, CustomTorsionForce with the harmonic
-    improper (k, theta0), NonbondedForce, CustomNonbondedForce with parmed's tabulated LJ "(a/r6)^2-b/r6" (CHARMM
-    NBFIX), CustomGBForce (HCT, OBC1, OBC2) and GBSAOBCForce, CMMotionRemover, MonteCarlo barostats, two- and
+    Supported: HarmonicBondForce (including Urey-Bradley), HarmonicAngleForce, PeriodicTorsionForce,
+    CMAPTorsionForce, CustomTorsionForce with the harmonic improper (k, theta0), NonbondedForce,
+    CHARMM tabulated LJ and separate LJ 1-4 terms, CustomGBForce (HCT, OBC1, OBC2) and GBSAOBCForce,
+    CMMotionRemover, MonteCarlo barostats, two- and
     three-particle average virtual sites. CustomExternalForce and CustomCentroidBondForce are skipped, not
     converted: the engine takes restraints as records of its own (src/engine_input.hpp), which this binding does not
     build.
@@ -272,6 +272,8 @@ def system_arrays(system):
     remove_com = False
     barostat = None
     gb_values, gb_terms = [], []
+    lj14 = {}
+    squared_acoef = True
     for f in system.getForces():
         if f.getName() == "IntermolecularRepulsion" or isinstance(f, (mm.CustomExternalForce, mm.CustomCentroidBondForce)):
             continue  # restraints are not read from the System: the engine takes them as records of its own
@@ -293,9 +295,24 @@ def system_arrays(system):
                 i, j, l, m, per, ph, kt = f.getTorsionParameters(k)
                 tors.append((i, j, l, m, per))
                 tors_p.append((kt.value_in_unit(unit.kilojoule_per_mole) * KJ, ph.value_in_unit(unit.radian)))
+        elif isinstance(f, mm.CustomBondForce):
+            e = f.getEnergyFunction().replace(" ", "")
+            if e != "4*epsilon*((sigma/r)^12-(sigma/r)^6)":
+                raise RuntimeError(f"unsupported CustomBondForce energy '{f.getEnergyFunction()}'")
+            names = [f.getPerBondParameterName(k) for k in range(f.getNumPerBondParameters())]
+            if sorted(names) != ["epsilon", "sigma"] or f.getNumGlobalParameters():
+                raise RuntimeError("separate 1-4 LJ needs parameters sigma and epsilon")
+            si, ei = names.index("sigma"), names.index("epsilon")
+            for k in range(f.getNumBonds()):
+                i, j, par = f.getBondParameters(k)
+                key = (min(i, j), max(i, j))
+                if key in lj14:
+                    raise RuntimeError(f"more than one LJ 1-4 term for atoms {key}")
+                lj14[key] = (float(par[si]) * 10, float(par[ei]) * KJ)
         elif isinstance(f, mm.CustomTorsionForce):
             e = f.getEnergyFunction().replace(" ", "")
-            if "k*dtheta_torus^2" not in e and "k*min(dtheta,2*pi-dtheta)^2" not in e:
+            unwrapped = e == "k*(theta-theta0)^2"
+            if not unwrapped and "k*dtheta_torus^2" not in e and "k*min(dtheta,2*pi-dtheta)^2" not in e:
                 raise RuntimeError(f"unsupported CustomTorsionForce energy '{f.getEnergyFunction()}'")
             names = [f.getPerTorsionParameterName(k) for k in range(f.getNumPerTorsionParameters())]
             if "k" not in names or "theta0" not in names:
@@ -303,6 +320,8 @@ def system_arrays(system):
             ik, it = names.index("k"), names.index("theta0")
             for k in range(f.getNumTorsions()):
                 i, j, l, m, par = f.getTorsionParameters(k)
+                if unwrapped and par[it] != 0:
+                    raise RuntimeError("an unwrapped harmonic improper needs theta0=0")
                 imp.append((i, j, l, m))
                 imp_p.append((par[ik] * KJ, par[it]))
         elif isinstance(f, mm.CMAPTorsionForce):
@@ -324,8 +343,15 @@ def system_arrays(system):
                 raise RuntimeError("more than one NonbondedForce")
             nb = f
         elif isinstance(f, mm.CustomNonbondedForce):
-            if not f.getEnergyFunction().replace(" ", "").startswith("(a/r6)^2-b/r6"):
+            e = f.getEnergyFunction().replace(" ", "").rstrip(";")
+            squared_acoef = e.startswith("(a/r6)^2-b/r6")
+            if not squared_acoef and e != "acoef(type1,type2)/r^12-bcoef(type1,type2)/r^6":
                 raise RuntimeError(f"unsupported CustomNonbondedForce energy '{f.getEnergyFunction()}'")
+            if not squared_acoef and (f.getNumPerParticleParameters() != 1 or
+                                      f.getPerParticleParameterName(0) != "type" or f.getNumInteractionGroups()):
+                raise RuntimeError("native CHARMM tabulated LJ needs a single type per particle")
+            if custom is not None:
+                raise RuntimeError("more than one tabulated LJ force")
             custom = f
         elif isinstance(f, mm.CustomGBForce):
             if gb is not None:
@@ -369,12 +395,22 @@ def system_arrays(system):
     if nb is None:
         raise RuntimeError("a NonbondedForce is required")
 
-    # Urey-Bradley: a bond force whose every pair is the 1-3 pair of an angle (when there is more than one)
+    # Urey-Bradley terms connect the ends of an angle. CHARMM36 can put
+    # them in the same HarmonicBondForce as bonds along the angle sides.
     ends = {tuple(sorted((a[0], a[2]))) for a in angles}
     bonds, ub = [], []
+    merged_bonds = custom is not None and not squared_acoef
+    if merged_bonds:
+        sides = {tuple(sorted((i, j))) for a in angles for i, j in zip(a, a[1:])}
+        sides.update(tuple(sorted((i, j))) for i, j, _ in cons)
     for s in bond_sets:
-        is_ub = len(s) > 0 and len(bond_sets) > 1 and all(tuple(sorted((b[0], b[1]))) in ends for b in s)
-        (ub if is_ub else bonds).extend(s)
+        if merged_bonds:
+            for b in s:
+                pair = tuple(sorted(b[:2]))
+                (ub if pair in ends and pair not in sides else bonds).append(b)
+        else:
+            is_ub = len(s) > 0 and len(bond_sets) > 1 and all(tuple(sorted(b[:2])) in ends for b in s)
+            (ub if is_ub else bonds).extend(s)
     r["bonds"] = np.array([b[:2] for b in bonds], dtype=np.int64).reshape(-1, 2)
     r["bond_params"] = np.array([b[2:] for b in bonds], dtype=np.float64).reshape(-1, 2)
     r["urey_bradley"] = np.array([b[:2] for b in ub], dtype=np.int64).reshape(-1, 2)
@@ -421,11 +457,17 @@ def system_arrays(system):
         nt = tables["acoef"][0]
         a = tables["acoef"][1].reshape(nt, nt).T  # Discrete2DFunction value index x + xsize y
         b = tables["bcoef"][1].reshape(nt, nt).T
-        lj_a = a * a * KJ * 1e12  # (sqrt(kJ/mol) nm^6)^2 -> kcal/mol A^12
+        lj_a = (a * a if squared_acoef else a) * KJ * 1e12
         lj_b = b * KJ * 1e6       # kJ/mol nm^6 -> kcal/mol A^6
         if np.any(eps != 0):
             raise RuntimeError("LJ in both NonbondedForce and CustomNonbondedForce is not supported")
         dispersion = 1 if custom.getUseLongRangeCorrection() else 0
+        if not squared_acoef:
+            if nb.getNonbondedMethod() != mm.NonbondedForce.NoCutoff and custom.getCutoffDistance() != nb.getCutoffDistance():
+                raise RuntimeError("Coulomb and tabulated LJ must use the same cutoff")
+            r["switch_distance"] = (custom.getSwitchingDistance().value_in_unit(unit.angstrom)
+                                    if custom.getUseSwitchingFunction() else 0.0)
+            r["openmm_switch"] = 1
     else:
         pairs = np.stack([sig, eps], axis=1)
         uniq, first, inverse = np.unique(pairs, axis=0, return_index=True, return_inverse=True)
@@ -450,8 +492,14 @@ def system_arrays(system):
         i, j, cp, s_, e_ = nb.getExceptionParameters(k)
         excl.append((i, j))
         cp = cp.value_in_unit(unit.elementary_charge**2)
-        e_ = e_.value_in_unit(unit.kilojoule_per_mole) * KJ
-        if cp == 0.0 and e_ == 0.0:
+        sigma = s_.value_in_unit(unit.nanometer) * 10
+        epsilon = e_.value_in_unit(unit.kilojoule_per_mole) * KJ
+        key = (min(i, j), max(i, j))
+        if key in lj14:
+            if epsilon != 0.0:
+                raise RuntimeError(f"LJ 1-4 term for atoms {key} also appears in the NonbondedForce")
+            sigma, epsilon = lj14.pop(key)
+        if cp == 0.0 and epsilon == 0.0:
             continue
         qq = q[i] * q[j]
         if cp == 0.0:
@@ -460,9 +508,15 @@ def system_arrays(system):
             raise RuntimeError(f"exception {i}-{j} has a charge product but the atoms are uncharged")
         else:
             scee = qq / cp
-        s6 = (s_.value_in_unit(unit.nanometer) * 10) ** 6
-        p14.append((min(i, j), max(i, j)))
-        p14p.append((scee, 4 * e_ * s6 * s6, 4 * e_ * s6))
+        s6 = sigma ** 6
+        p14.append(key)
+        p14p.append((scee, 4 * epsilon * s6 * s6, 4 * epsilon * s6))
+    if lj14:
+        raise RuntimeError("separate LJ 1-4 terms must be Coulomb exceptions")
+    if custom is not None and not squared_acoef:
+        lj_excluded = {tuple(sorted(custom.getExclusionParticles(k))) for k in range(custom.getNumExclusions())}
+        if lj_excluded != {tuple(sorted(pair)) for pair in excl}:
+            raise RuntimeError("Coulomb and tabulated LJ must exclude the same pairs")
     r["exclusions"] = np.array(excl, dtype=np.int64).reshape(-1, 2)
     r["pairs14"] = np.array(p14, dtype=np.int64).reshape(-1, 2)
     r["pairs14_params"] = np.array(p14p, dtype=np.float64).reshape(-1, 3)

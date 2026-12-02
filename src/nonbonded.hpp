@@ -38,6 +38,7 @@ struct NonbondedParams {
   float sharedAlpha = 0.f;
   float ljpmeBeta = 0.f;     // > 0: LJ-PME direct space (geometric dispersion correction; LJ not switched)
   float rfDielectric = 0.f;  // > 0 with alpha == 0: OpenMM's reaction field (CutoffPeriodic) instead of plain truncation
+  bool wideTypes = false, wideTriangle = false;
   bool allPairs = false;     // non-periodic system: all-pairs kernel regardless of the box
   bool allowBlackwellTensor = false;  // allow automatic tensor lists for the rigid-water role plan
 };
@@ -64,6 +65,7 @@ struct NonbondedParams {
 class Nonbonded {
  public:
   const std::vector<float>& c6_per_type() const { return c6type_; }
+  static constexpr int kMaxWideLJTypes = 64;
   static constexpr int kCellCap = 64;        // CELL_LIST_LEN
   static constexpr int kStencil = 17;        // CELL_NBRS_MAX
   static constexpr int kTower = 5;           // tower cells, slots 0..4
@@ -132,6 +134,7 @@ class Nonbonded {
   int nTypes_;
   float electroCut_ = 0.f;
   unsigned ljRows_ = ~0u;
+  bool wide_ = false, wideTriangle_ = false;
   int roleSort_ = 0;
   bool shortCoulomb_ = false;
   bool useTriangle_[2]{};  // separate and fused list phases

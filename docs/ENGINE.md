@@ -111,13 +111,13 @@ c++ -std=c++17 -O3 -Isrc tests/test_bcc_ortho.cpp src/{prolate,bcc_ortho}.cpp -o
 
 ## Open work
 
-**Features without a test here.** The checks cover AMBER force fields with three-site water in rectangular boxes of
-62 to 109 A, PME with a 9 A cutoff, Langevin NVT and NVE at 4 and 2 fs, in mixed and single precision. The engine
-also implements what follows, and nothing in this repository would notice if a change broke it. A pull request that
+**Features without a test here.** The public checks cover AMBER force fields with three-site water in rectangular
+boxes of 62 to 109 A, PME with a 9 A cutoff, Langevin NVT and NVE at 4 and 2 fs, in mixed and single precision.
+`tests/test_charmm.py` compares CHARMM36 forces, energy terms, NBFIX and dynamics with OpenMM.
+The engine also implements what follows. A pull request that
 adds such a test (a measurement against OpenMM with a limit, as in `tools/check.py`) is as welcome as one that adds
 speed, and until a feature has a test, leave its code path as it is:
 
-- CHARMM terms: Urey-Bradley, CMAP, harmonic impropers, NBFIX (tabulated LJ);
 - triclinic boxes, small boxes and non-periodic systems (the all-pairs kernel, B-spline PME);
 - boxes outside the two-mesh scheme (longer than 113 A, elongated), cutoffs other than 9 A;
 - the Monte Carlo barostats (isotropic, anisotropic, membrane);
