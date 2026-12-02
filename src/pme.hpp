@@ -2,12 +2,15 @@
 #include <cufft.h>
 
 #include <array>
+#include <memory>
 #include <vector>
 
 #include "cuda_util.cuh"
 #include "prolate.hpp"
 
 namespace acemd {
+
+struct LargeBccPlans;
 
 // Ewald coefficient such that erfc(alpha * rc) / rc == tolerance (as ACEMD 2 / NAMD).
 double ewald_coefficient(double cutoff, double tolerance);
@@ -76,6 +79,7 @@ class Pme {
   int bccFFT_ = 0, bccSpread_ = 2, bccGather_ = 3;
   int bccGatherBox_ = 0;
   bool bccGatherProbe_ = false;
+  std::unique_ptr<LargeBccPlans> largeBcc_;
   int espP_ = 0;            // ESP prolate mesh window of P points (0 = B-splines)
   int espTile_ = 0;         // edge of the spreading tile
   int espBrick_ = 2;        // cells per spreading block edge (ACEMD_ESP_BRICK)

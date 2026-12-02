@@ -489,6 +489,9 @@ __global__ void __launch_bounds__(BLOCK, 512/BLOCK) esp_force_brick_kernel(CellV
 #include "bcc_assignment.cuh"
 #include "bcc_gather_box.cuh"
 #include "bcc_gather_box_probe.cuh"
+#include "bcc_large_brick.cuh"
+#include "bcc_spread_large.cuh"
+#include "bcc_gather_large.cuh"
 
 // 5. PmeKSpace_compute_energy_kernel: block (k1, k2), thread k3 <= K3/2
 // espYScale > 0: ESP mesh kernel psi_0(|m| 2 pi rc / cs) in place of exp(-pi^2 m^2 / alpha^2)
@@ -648,6 +651,139 @@ static std::vector<float4> bcc_blend(const std::vector<float>& plus, const std::
   return blend;
 }
 
+namespace {
+
+struct LargeBccPlan {
+  LargeBccBrick brick{};
+  dim3 grid;
+  size_t shared=0;
+  int resident=0;
+};
+
+struct LargeBccCache {
+  LargeBccPlan plan;
+  int3 nc{};
+  float3 margin{};
+  int cap=0;
+
+  bool matches(CellView cv, float3 m) const {
+    return cap==cv.cap && nc.x==cv.nc.x && nc.y==cv.nc.y && nc.z==cv.nc.z &&
+           margin.x==m.x && margin.y==m.y && margin.z==m.z;
+  }
+};
+
+static int spread_safe_atoms(const std::vector<float>& q, const std::vector<float>& c) {
+  if (c.size()!=5) return 0;
+  const double v=c[0], a=.125-.75*v, b=.25*v-.125;
+  const double ds=8*(std::abs(c[1])+std::abs(c[3]))+4*std::abs(c[3])+.5;
+  const double dtr=2*(std::abs(c[2])+std::abs(c[4])+std::abs(a)+std::abs(b))+
+                   8*(std::abs(c[2])+std::abs(c[4]))+4*(std::abs(c[4])+std::abs(b));
+  // Bound each assignment weight between samples by its derivative envelope.
+  double bound=0;
+  for (int i=0;i<=256;++i) {
+    const double t=i/256., x=2*t-1, r=x*x, h=(1-r)*(1-r);
+    const double sr=h*(c[1]+r*c[3])+.5*(t*(t-1)+v), tr=x*(h*(c[2]+r*c[4])+b*r+a);
+    const double am=.5*(sr+tr), dp=.5*(sr-tr);
+    bound=std::max({bound,std::abs(am),std::abs(1-t-2*am+dp),std::abs(t+am-2*dp),std::abs(dp)});
+  }
+  const double slope=1+.5*ds+1.5*dtr;
+  bound+=slope/512 + .001*(slope+std::abs(v));
+  double maxQ=0;
+  for (float vq:q) maxQ=std::max(maxQ,double(std::abs(vq)));
+  const double contribution=maxQ*kGridFix*bound*bound*bound*1.00001+1;
+  return std::isfinite(contribution) ? int(std::min(4096.,2147483647./contribution)) : 0;
+}
+
+static int bcc_brick_reciprocal(int d) { return (65536+d-1)/d; }
+
+static double large_gather_cost(const LargeBccPlan& plan, int sms, double density) {
+  const int blocks=plan.grid.x*plan.grid.y*plan.grid.z;
+  const int busiest=(blocks+sms-1)/sms, resident=std::min(busiest,plan.resident);
+  const int waves=(busiest+plan.resident-1)/plan.resident;
+  const double atoms=density*plan.brick.count;
+  const double reads=2.0*plan.brick.volume()*busiest/std::min(8*resident,16);
+  const double adjoint=atoms*busiest/std::min(32*resident,256);
+  return reads+25*adjoint+8*waves*std::ceil(atoms/kLargeBccGatherThreads);
+}
+
+}  // namespace
+
+struct LargeBccPlans {
+  int smCount=0, sharedLimit=0, safeAtoms=0;
+  LargeBccCache spread, gather;
+
+  LargeBccPlans(const std::vector<float>& q, const std::vector<float>& weights)
+      : safeAtoms(spread_safe_atoms(q,weights)) {
+    int device=0;
+    CUDA_CHECK(cudaGetDevice(&device));
+    CUDA_CHECK(cudaDeviceGetAttribute(&smCount,cudaDevAttrMultiProcessorCount,device));
+    CUDA_CHECK(cudaDeviceGetAttribute(&sharedLimit,cudaDevAttrMaxSharedMemoryPerBlock,device));
+  }
+
+  template<int N, bool Gather>
+  const LargeBccPlan& select(CellView cv, float3 m, int atoms) {
+    auto& cache=Gather ? gather : spread;
+    if (cache.matches(cv,m)) return cache.plan;
+    cache={LargeBccPlan{},cv.nc,m,cv.cap};
+    const int cellCount=cv.nc.x*cv.nc.y*cv.nc.z;
+    if (!cellCount || (!Gather && !safeAtoms)) return cache.plan;
+    const auto extent=[](int width,int n,float margin) { return 4+int(std::ceil(double(width)*N/n+2*margin)); };
+    constexpr int maxTileEdge=16;
+    std::array<int,3*maxTileEdge*maxTileEdge*maxTileEdge+1> capacityByTile{};
+    double best=1.e30;
+    for (int x=Gather?1:2;x<=4;++x) for (int y=Gather?1:2;y<=4;++y) for (int z=Gather?1:2;z<=4;++z) {
+      LargeBccPlan p;
+      p.brick.cells=make_int3(x,y,z);
+      p.brick.count=x*y*z;
+      p.brick.extent=make_int3(extent(x,cv.nc.x,m.x),extent(y,cv.nc.y,m.y),extent(z,cv.nc.z,m.z));
+      const int3 e=p.brick.extent;
+      if (std::max({e.x,e.y,e.z})>maxTileEdge) continue;
+      p.grid=dim3((Gather?1:2)*((cv.nc.x+x-1)/x),(cv.nc.y+y-1)/y,(cv.nc.z+z-1)/z);
+      const int blocks=p.grid.x*p.grid.y*p.grid.z;
+      if (blocks<smCount) continue;
+      p.shared=Gather ? 2*e.x*e.y*(e.z|1)*sizeof(float) :
+          p.brick.volume()*(sizeof(int)+(p.brick.count*cv.cap>safeAtoms ? sizeof(long long) : 0));
+      if (p.shared>size_t(sharedLimit) || p.shared/sizeof(int)>=capacityByTile.size()) continue;
+      int& saved=capacityByTile[p.shared/sizeof(int)];
+      if (!saved) {
+        int resident=0;
+        if constexpr (Gather) {
+          CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&resident,bcc_gather_large_brick<N>,
+                        kLargeBccGatherThreads,p.shared));
+        } else {
+          CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&resident,bcc_spread_large_brick<N,1>,
+                        kLargeBccSpreadThreads,p.shared));
+        }
+        saved=resident ? resident : -1;
+      }
+      if (saved<0) continue;
+      p.resident=saved;
+      const double work=Gather ? large_gather_cost(p,smCount,double(atoms)/cellCount) :
+                                double(blocks)*p.brick.volume();
+      if (work>=best) continue;
+      best=work;
+      p.brick.reciprocalX=bcc_brick_reciprocal(x);
+      p.brick.reciprocalY=bcc_brick_reciprocal(y);
+      p.brick.reciprocalZ=bcc_brick_reciprocal(e.z);
+      cache.plan=p;
+    }
+    return cache.plan;
+  }
+
+  template<int N>
+  bool launch_spread(CellView cv, float3 gs, float3 margin, float* grid, const int* rebuild, bool onRebuild,
+                     cudaStream_t s) {
+    const auto& p=select<N,false>(cv,margin,0);
+    if (!p.resident) return false;
+    const int reciprocal=bcc_brick_reciprocal(p.brick.extent.y);
+    constexpr int B=kLargeBccSpreadThreads;
+    if (!rebuild) bcc_spread_large_brick<N,0><<<p.grid,B,p.shared,s>>>(cv,gs,margin,grid,rebuild,p.brick,reciprocal,safeAtoms);
+    else if (onRebuild) bcc_spread_large_brick<N,1><<<p.grid,B,p.shared,s>>>(cv,gs,margin,grid,rebuild,p.brick,reciprocal,safeAtoms);
+    else bcc_spread_large_brick<N,-1><<<p.grid,B,p.shared,s>>>(cv,gs,margin,grid,rebuild,p.brick,reciprocal,safeAtoms);
+    return true;
+  }
+};
+
 Pme::Pme(const std::vector<double>& charge, std::array<int, 3> grid, double alpha, const std::array<double, 3>& box,
          const EspSplit* esp)
     : n_((int)charge.size()), K_(grid), dim3_(2 * (grid[2] / 2 + 1)), alpha_(alpha) {
@@ -727,6 +863,7 @@ Pme::Pme(const std::vector<double>& charge, std::array<int, 3> grid, double alph
     bccGatherProbe_=std::getenv("ACEMD_BCC_GATHER_PROBE")!=nullptr;
     if(const char* mode=std::getenv("ACEMD_BCC_SPREAD")) bccSpread_=std::atoi(mode);
     else if (bccSI_ && espP_ == 4) bccSpread_ = 3;
+    if ((N==48 || N==64) && bccSI_ && espP_==4) largeBcc_=std::make_unique<LargeBccPlans>(q,esp->bccSI);
     if (N==32) {
       const char* mode=std::getenv("ACEMD_BCC_FFT");
       bccFFT_ = mode ? std::atoi(mode) : 2;
@@ -809,9 +946,17 @@ static void spread_large_bcc(int tile, int bricks, CellView cv, float3 gs, float
 }
 
 template <int N>
-static void gather_large_bcc(int tile, int bricks, CellView cv, float3 gs, const float* grid, float scale,
-                             float3* force, int forceN, float3 margin, cudaStream_t s) {
-  if (tile > 12 || std::getenv("ACEMD_NO_CACHED_GATHER"))
+static void gather_large_bcc(LargeBccPlans* plans, int tile, int bricks, CellView cv, float3 gs, const float* grid,
+                             float scale, float3* force, int forceN, float3 margin, cudaStream_t s) {
+  const bool uncached=std::getenv("ACEMD_NO_CACHED_GATHER")!=nullptr;
+  if (!uncached && plans) {
+    const auto& p=plans->select<N,true>(cv,margin,forceN);
+    if (p.resident) {
+      bcc_gather_large_brick<N><<<p.grid,kLargeBccGatherThreads,p.shared,s>>>(cv,gs,margin,p.brick,grid,scale,force,forceN);
+      return;
+    }
+  }
+  if (tile > 12 || uncached)
     bcc_gather_kernel<256,true,4,true,false,false,N><<<bricks,256,0,s>>>(cv,gs,grid,scale,force,forceN,margin);
   else if (tile == 12)
     bcc_gather_kernel<256,true,4,true,true,false,N,12><<<bricks,256,0,s>>>(cv,gs,grid,scale,force,forceN,margin);
@@ -827,7 +972,12 @@ bool Pme::supports_guarded_spread(const CellView& cv, const Box& box) const {
   if ((n!=32 && n!=48 && n!=64) || n!=K_[1] || n!=K_[2]) return false;
   float3 gs, margin;
   const int tile = spread_geometry(cv, box, make_int3(n,n,n), espP_, gs, margin);
-  return n==32 ? tile==10 : tile>=8 && tile<=12;
+  if (n==32) return tile==10;
+  if (largeBcc_) {
+    if (n==48 ? largeBcc_->select<48,false>(cv,margin,0).resident : largeBcc_->select<64,false>(cv,margin,0).resident)
+      return true;
+  }
+  return tile>=8 && tile<=12;
 }
 
 bool Pme::supports_dispersion() const {
@@ -911,6 +1061,12 @@ void Pme::spread(const CellView& cv, const Box& box, cudaStream_t s, bool gridCl
           if (espP_!=4 || BR!=2) fail("large BCC grids require a two-cell exact-moment P4 spread");
           // The generic path serves explicit spread modes and tiles outside the tuned range.
           const int tile = bccSpread_==3 && SPREAD_CONST_GRID ? espTile_ : 0;
+          if (tile && largeBcc_ &&
+              (K.x==48 ? largeBcc_->launch_spread<48>(cv,gs,margin,q,rebuild,onRebuild,s) :
+                         largeBcc_->launch_spread<64>(cv,gs,margin,q,rebuild,onRebuild,s))) {
+            CUDA_CHECK_LAUNCH();
+            return;
+          }
           if (tile==0) {
             esp_spread_kernel<4,0,0,2,true><<<2*nBlocks,SPREAD_BLOCK,smem,s>>>(cv,BR,gs,K,espTile_,dim3_,margin,q);
           } else if (K.x==48) {
@@ -1051,8 +1207,8 @@ void Pme::finish(const CellView& cv, const Box& box, float3* force, bool withFor
       if(bccSI_) {
         if (K.x==48 || K.x==64) {
           if (espP_!=4 || SPREAD_BRICK!=2) fail("large BCC grids require a two-cell exact-moment P4 gather");
-          if (K.x==48) gather_large_bcc<48>(espTile_,b,cv,gs,q,scal,force,n_,margin,s);
-          else gather_large_bcc<64>(espTile_,b,cv,gs,q,scal,force,n_,margin,s);
+          if (K.x==48) gather_large_bcc<48>(largeBcc_.get(),espTile_,b,cv,gs,q,scal,force,n_,margin,s);
+          else gather_large_bcc<64>(largeBcc_.get(),espTile_,b,cv,gs,q,scal,force,n_,margin,s);
           CUDA_CHECK_LAUNCH();
           return;
         }
