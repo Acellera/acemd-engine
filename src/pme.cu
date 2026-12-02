@@ -483,6 +483,30 @@ __global__ void __launch_bounds__(BLOCK, 512/BLOCK) esp_force_brick_kernel(CellV
 #include "bcc_gather_box.cuh"
 #include "bcc_gather_box_probe.cuh"
 
+// Prolate spread, FFT and influence keep the higher PME stream priority.
+// The final gather shares the normal priority of direct-space work.
+template<class Kernel,class... Args>
+static void launch_prolate_gather(Kernel kernel,int blocks,int threads,size_t shared,cudaStream_t stream,Args... args) {
+  int normal,high;
+  CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&normal,&high));
+  if (normal==high) {
+    kernel<<<blocks,threads,shared,stream>>>(args...);
+    return;
+  }
+  cudaLaunchAttribute priority{};
+  priority.id=cudaLaunchAttributePriority;
+  priority.val.priority=normal;
+  cudaLaunchConfig_t cfg{};
+  cfg.gridDim=dim3(blocks);
+  cfg.blockDim=dim3(threads);
+  cfg.dynamicSmemBytes=shared;
+  cfg.stream=stream;
+  cfg.attrs=&priority;
+  cfg.numAttrs=1;
+  CUDA_CHECK(cudaLaunchKernelEx(&cfg,kernel,args...));
+}
+
+
 // 5. PmeKSpace_compute_energy_kernel: block (k1, k2), thread k3 <= K3/2
 // espYScale > 0: ESP mesh kernel psi_0(|m| 2 pi rc / cs) in place of exp(-pi^2 m^2 / alpha^2)
 template <bool E>
@@ -1042,26 +1066,26 @@ void Pme::finish(const CellView& cv, const Box& box, float3* force, bool withFor
                                       cv.maxDisplacement*gs.y+8*1.192092896e-7f*K.y,
                                       cv.maxDisplacement*gs.z+8*1.192092896e-7f*K.z);
       // The phase origin and conservative bound are the same as in spread().
-      esp_force_brick_kernel<4,true,64,true><<<b,64,10*10*11*sizeof(float),s>>>(
-          cv,gs,K,dim3_,qarr_.data(),forceScale,force,n_,margin);
+      launch_prolate_gather(esp_force_brick_kernel<4,true,64,true>,b,64,10*10*11*sizeof(float),s,
+                            cv,gs,K,dim3_,qarr_.data(),forceScale,force,n_,margin);
       CUDA_CHECK_LAUNCH();
       return;
     }
     if ((K.x&(K.x-1))==0&&(K.y&(K.y-1))==0&&(K.z&(K.z-1))==0) {
     switch(espP_) {
-      case 4: esp_force_brick_kernel<4,true,BLOCK><<<b,BLOCK,0,s>>>(cv,gs,K,dim3_,qarr_.data(),forceScale,force,n_);break;
-      case 5: esp_force_brick_kernel<5,true,BLOCK><<<b,BLOCK,0,s>>>(cv,gs,K,dim3_,qarr_.data(),forceScale,force,n_);break;
-      case 6: esp_force_brick_kernel<6,true,BLOCK><<<b,BLOCK,0,s>>>(cv,gs,K,dim3_,qarr_.data(),forceScale,force,n_);break;
-      case 7: esp_force_brick_kernel<7,true,BLOCK><<<b,BLOCK,0,s>>>(cv,gs,K,dim3_,qarr_.data(),forceScale,force,n_);break;
-      case 8: esp_force_brick_kernel<8,true,BLOCK><<<b,BLOCK,0,s>>>(cv,gs,K,dim3_,qarr_.data(),forceScale,force,n_);break;
+      case 4: launch_prolate_gather(esp_force_brick_kernel<4,true,BLOCK>,b,BLOCK,0,s,cv,gs,K,dim3_,qarr_.data(),forceScale,force,n_,make_float3(0,0,0));break;
+      case 5: launch_prolate_gather(esp_force_brick_kernel<5,true,BLOCK>,b,BLOCK,0,s,cv,gs,K,dim3_,qarr_.data(),forceScale,force,n_,make_float3(0,0,0));break;
+      case 6: launch_prolate_gather(esp_force_brick_kernel<6,true,BLOCK>,b,BLOCK,0,s,cv,gs,K,dim3_,qarr_.data(),forceScale,force,n_,make_float3(0,0,0));break;
+      case 7: launch_prolate_gather(esp_force_brick_kernel<7,true,BLOCK>,b,BLOCK,0,s,cv,gs,K,dim3_,qarr_.data(),forceScale,force,n_,make_float3(0,0,0));break;
+      case 8: launch_prolate_gather(esp_force_brick_kernel<8,true,BLOCK>,b,BLOCK,0,s,cv,gs,K,dim3_,qarr_.data(),forceScale,force,n_,make_float3(0,0,0));break;
     }
     }else {
     switch(espP_) {
-      case 4: esp_force_brick_kernel<4,false,BLOCK><<<b,BLOCK,0,s>>>(cv,gs,K,dim3_,qarr_.data(),forceScale,force,n_);break;
-      case 5: esp_force_brick_kernel<5,false,BLOCK><<<b,BLOCK,0,s>>>(cv,gs,K,dim3_,qarr_.data(),forceScale,force,n_);break;
-      case 6: esp_force_brick_kernel<6,false,BLOCK><<<b,BLOCK,0,s>>>(cv,gs,K,dim3_,qarr_.data(),forceScale,force,n_);break;
-      case 7: esp_force_brick_kernel<7,false,BLOCK><<<b,BLOCK,0,s>>>(cv,gs,K,dim3_,qarr_.data(),forceScale,force,n_);break;
-      case 8: esp_force_brick_kernel<8,false,BLOCK><<<b,BLOCK,0,s>>>(cv,gs,K,dim3_,qarr_.data(),forceScale,force,n_);break;
+      case 4: launch_prolate_gather(esp_force_brick_kernel<4,false,BLOCK>,b,BLOCK,0,s,cv,gs,K,dim3_,qarr_.data(),forceScale,force,n_,make_float3(0,0,0));break;
+      case 5: launch_prolate_gather(esp_force_brick_kernel<5,false,BLOCK>,b,BLOCK,0,s,cv,gs,K,dim3_,qarr_.data(),forceScale,force,n_,make_float3(0,0,0));break;
+      case 6: launch_prolate_gather(esp_force_brick_kernel<6,false,BLOCK>,b,BLOCK,0,s,cv,gs,K,dim3_,qarr_.data(),forceScale,force,n_,make_float3(0,0,0));break;
+      case 7: launch_prolate_gather(esp_force_brick_kernel<7,false,BLOCK>,b,BLOCK,0,s,cv,gs,K,dim3_,qarr_.data(),forceScale,force,n_,make_float3(0,0,0));break;
+      case 8: launch_prolate_gather(esp_force_brick_kernel<8,false,BLOCK>,b,BLOCK,0,s,cv,gs,K,dim3_,qarr_.data(),forceScale,force,n_,make_float3(0,0,0));break;
     }
     }
   } else if (espP_) {

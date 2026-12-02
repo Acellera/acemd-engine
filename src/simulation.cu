@@ -1675,7 +1675,8 @@ void Simulation::run() {
   const bool debugSync = std::getenv("ACEMD_DEBUG_SYNC") != nullptr;  // sync + scan state after every launch
   const char debugMode = debugSync ? std::getenv("ACEMD_DEBUG_SYNC")[0] : 0;  // 'e': device sync after eager steps only
   const char* schedule = std::getenv("ACEMD_GRAPH_SCHEDULE");
-  const bool useNodePriorities = schedule ? std::atoi(schedule) != 0 : esp_.bcc;
+  const bool prolate = pme_ && esp_.P > 0 && !esp_.bcc;
+  const bool useNodePriorities = schedule ? std::atoi(schedule) != 0 : esp_.bcc || prolate;
   const unsigned long long graphFlags = useNodePriorities ? cudaGraphInstantiateFlagUseNodePriority : 0;
 
   for (long step = start + 1; step <= cfg_.run; ++step) {
@@ -1702,8 +1703,8 @@ void Simulation::run() {
             g = nullptr;
           }
         }
-        // BCC's wider FFT blocks would otherwise wait for several direct-space
-        // CTA waves despite being on the high-priority reciprocal stream.
+        // Use the captured priorities for the reciprocal mesh stages.
+        // The launch stream priority alone can delay their FFT blocks.
         if (!g) CUDA_CHECK(cudaGraphInstantiate(&g, graph, graphFlags));
         CUDA_CHECK(cudaGraphDestroy(graph));
         stale = 0;
