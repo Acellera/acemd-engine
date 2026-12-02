@@ -364,6 +364,7 @@ __global__ void __launch_bounds__(SPREAD_BLOCK) esp_spread_kernel(CellView cv, i
 }
 
 #include "bcc_spread_tuned.cuh"
+#include "bcc_spread_adaptive.cuh"
 
 // One thread per atom: interpolate the force from the convolved grid.
 template <int P, bool POW2 = false>
@@ -641,6 +642,29 @@ static std::vector<float4> bcc_blend(const std::vector<float>& plus, const std::
   return blend;
 }
 
+static int bcc_spread_safe_atoms(const std::vector<float>& q, const std::vector<float>& c) {
+  if(c.size()!=5) return 0;
+  const double v=c[0], a=.125-.75*v, b=.25*v-.125;
+  const double ds=8*(std::abs(c[1])+std::abs(c[3]))+4*std::abs(c[3])+.5;
+  const double dtr=2*(std::abs(c[2])+std::abs(c[4])+std::abs(a)+std::abs(b))+
+                   8*(std::abs(c[2])+std::abs(c[4]))+4*(std::abs(c[4])+std::abs(b));
+  // Sample the cubic-coset weights. The derivative envelope bounds the gap
+  // between samples. The last margin covers float evaluation and endpoints.
+  double bound=0;
+  for(int i=0;i<=256;++i) {
+    const double t=i/256., x=2*t-1, r=x*x, h=(1-r)*(1-r);
+    const double sr=h*(c[1]+r*c[3])+.5*(t*(t-1)+v), tr=x*(h*(c[2]+r*c[4])+b*r+a);
+    const double am=.5*(sr+tr), dp=.5*(sr-tr);
+    bound=std::max({bound,std::abs(am),std::abs(1-t-2*am+dp),std::abs(t+am-2*dp),std::abs(dp)});
+  }
+  const double slope=1+.5*ds+1.5*dtr;
+  bound+=slope/512 + .001*(slope+std::abs(v));
+  double maxQ=0;
+  for(float vq:q) maxQ=std::max(maxQ,double(std::abs(vq)));
+  const double maxTerm=maxQ*kGridFix*bound*bound*bound*1.00001+1;
+  return maxTerm>0 && std::isfinite(maxTerm) ? int(std::min(4096.,2147483647./maxTerm)) : 0;
+}
+
 Pme::Pme(const std::vector<double>& charge, std::array<int, 3> grid, double alpha, const std::array<double, 3>& box,
          const EspSplit* esp)
     : n_((int)charge.size()), K_(grid), dim3_(2 * (grid[2] / 2 + 1)), alpha_(alpha) {
@@ -687,6 +711,12 @@ Pme::Pme(const std::vector<double>& charge, std::array<int, 3> grid, double alph
   if (esp && !esp->bccSI.empty()) {
     bccSI_=true;espP_=esp->P;
     CUDA_CHECK(cudaMemcpyToSymbol(cSI,esp->bccSI.data(),esp->bccSI.size()*sizeof(float)));
+    if(espP_==4) {
+      bccSpreadSafeAtoms_=bcc_spread_safe_atoms(q,esp->bccSI);
+      int device;
+      CUDA_CHECK(cudaGetDevice(&device));
+      CUDA_CHECK(cudaDeviceGetAttribute(&bccSpreadSMs_,cudaDevAttrMultiProcessorCount,device));
+    }
   } else if (esp && esp->P > 0) {  // deconvolution by the prolate window's Fourier transform
     if ((int)esp->win.size() != kEspWin) fail("internal: ESP window fit size");
     espP_ = esp->P;
@@ -778,11 +808,16 @@ static int spread_geometry(const CellView& cv, const Box& box, int3 K, int P,
                     (int)std::ceil((double)BR*K.z/cv.nc.z+2.0*margin.z)});
 }
 
+static bool has_tuned_spread_tile(int tile) {
+  return tile >= 8 && tile <= 12;
+}
+
 bool Pme::supports_guarded_spread(const CellView& cv, const Box& box) const {
   if (!bcc_ || !bccSI_ || espP_!=4 || bccSpread_!=3 || SPREAD_BRICK!=2 || !SPREAD_CONST_GRID ||
       K_[0]!=32 || K_[1]!=32 || K_[2]!=32) return false;
   float3 gs, margin;
-  return spread_geometry(cv, box, make_int3(32,32,32), espP_, gs, margin)==10;
+  const int tile=spread_geometry(cv, box, make_int3(32,32,32), espP_, gs, margin);
+  return dispOn_ ? tile==10 : has_tuned_spread_tile(tile);
 }
 
 bool Pme::supports_dispersion() const {
@@ -847,6 +882,72 @@ void Pme::finish_spread(const CellView& cv, const Box& box, float3* force, cudaS
   finish(cv, box, force, true, nullptr, false, 1.0f, s);
 }
 
+template<int T>
+static void launch_bcc_spread_si4(int blocks, cudaStream_t s, const CellView& cv, float3 gs, float3 margin,
+                                 float* q, const int* rebuild, bool onRebuild, float* qd, const float* cd) {
+  if (qd) {
+    if (!rebuild) bcc_spread_si4<T,0,true><<<blocks,128,0,s>>>(cv,gs,margin,q,nullptr,qd,cd);
+    else if (onRebuild) bcc_spread_si4<T,1,true><<<blocks,128,0,s>>>(cv,gs,margin,q,rebuild,qd,cd);
+    else bcc_spread_si4<T,-1,true><<<blocks,128,0,s>>>(cv,gs,margin,q,rebuild,qd,cd);
+  } else if (!rebuild) bcc_spread_si4<T><<<blocks,128,0,s>>>(cv,gs,margin,q);
+  else if (onRebuild) bcc_spread_si4<T,1><<<blocks,128,0,s>>>(cv,gs,margin,q,rebuild);
+  else bcc_spread_si4<T,-1><<<blocks,128,0,s>>>(cv,gs,margin,q,rebuild);
+}
+
+static BccSpreadBrick make_bcc_brick(int3 cells,int3 nc,float3 margin) {
+  const auto tile=[](int width,int n,float travel) {
+    return 4+int(std::ceil(double(width)*32/n+2*travel));
+  };
+  BccSpreadBrick b{};
+  b.cells=cells;
+  b.tile=make_int3(tile(cells.x,nc.x,margin.x),tile(cells.y,nc.y,margin.y),tile(cells.z,nc.z,margin.z));
+  b.volume=b.tile.x*b.tile.y*b.tile.z;
+  b.reciprocalY=(65536+b.tile.y-1)/b.tile.y;
+  b.reciprocalZ=(65536+b.tile.z-1)/b.tile.z;
+  return b;
+}
+
+static dim3 bcc_brick_grid(int3 nc,int3 b) {
+  // Adjacent blocks along x handle the two cosets of the same brick.
+  return dim3(2*((nc.x+b.x-1)/b.x),(nc.y+b.y-1)/b.y,(nc.z+b.z-1)/b.z);
+}
+
+static BccSpreadBrick choose_bcc_brick(int3 nc,float3 margin,int smCount) {
+  const BccSpreadBrick fixed=make_bcc_brick(make_int3(2,2,2),nc,margin);
+  const int t=std::max({fixed.tile.x,fixed.tile.y,fixed.tile.z});
+  const dim3 fixedGrid=bcc_brick_grid(nc,fixed.cells);
+  int bestWork=fixedGrid.x*fixedGrid.y*fixedGrid.z*t*t*t;
+  BccSpreadBrick best{};
+  // Minimize the number of tile points visited by the two cosets.
+  // Leave at least one block per SM and limit the tile footprint.
+  for(int x=2;x<=4;++x) for(int y=2;y<=4;++y) for(int z=2;z<=4;++z) {
+    const auto b=make_bcc_brick(make_int3(x,y,z),nc,margin);
+    const dim3 grid=bcc_brick_grid(nc,b.cells);
+    const int blocks=grid.x*grid.y*grid.z;
+    if(blocks<smCount || std::max({b.tile.x,b.tile.y,b.tile.z})>14) continue;
+    const int work=blocks*b.volume;
+    if(work<bestWork) {
+      best=b;
+      bestWork=work;
+    }
+  }
+  return best;
+}
+
+static bool try_bcc_brick(const CellView& cv,float3 gs,float3 margin,float* q,const int* rebuild,bool onRebuild,
+                          int safeAtoms,int smCount,cudaStream_t s) {
+  if(safeAtoms<=0) return false;
+  const BccSpreadBrick b=choose_bcc_brick(cv.nc,margin,smCount);
+  if(!b.volume) return false;
+  const dim3 blocks=bcc_brick_grid(cv.nc,b.cells);
+  const size_t shared=sizeof(int)*b.volume;
+  constexpr int B=kBccSpreadBrickThreads;
+  if(!rebuild) bcc_spread_brick<0><<<blocks,B,shared,s>>>(cv,gs,margin,q,nullptr,b,safeAtoms);
+  else if(onRebuild) bcc_spread_brick<1><<<blocks,B,shared,s>>>(cv,gs,margin,q,rebuild,b,safeAtoms);
+  else bcc_spread_brick<-1><<<blocks,B,shared,s>>>(cv,gs,margin,q,rebuild,b,safeAtoms);
+  return true;
+}
+
 void Pme::spread(const CellView& cv, const Box& box, cudaStream_t s, bool gridCleared, const int* rebuild, bool onRebuild) {
   int3 K = make_int3(K_[0], K_[1], K_[2]);
   if (espP_) {
@@ -865,15 +966,23 @@ void Pme::spread(const CellView& cv, const Box& box, cudaStream_t s, bool gridCl
         if(!grid32) fail("exact-moment BCC requires a 32-cubed lattice");
 #define BCC_SCATTER(P,T,MODE,GRID) esp_spread_kernel<P,T,32,MODE,true><<<GRID,SPREAD_BLOCK,smem,s>>>(cv,BR,gs,K,espTile_,dim3_,margin,q)
 #define BCC_SCATTER_SELECT(P,T) do { if(bccSpread_==1) BCC_SCATTER(P,T,1,dim3(nBlocks,2)); else BCC_SCATTER(P,T,2,2*nBlocks); } while(0)
-        if (espP_==4 && espTile_==10 && SPREAD_BRICK==2 && bccSpread_==3) {
-          if (dispOn_) {
-            float* qd=qarrD_.data();const float* cd=coefD_.data();
-            if (!rebuild) bcc_spread_si4<0,true><<<2*nBlocks,128,0,s>>>(cv,gs,margin,q,nullptr,qd,cd);
-            else if (onRebuild) bcc_spread_si4<1,true><<<2*nBlocks,128,0,s>>>(cv,gs,margin,q,rebuild,qd,cd);
-            else bcc_spread_si4<-1,true><<<2*nBlocks,128,0,s>>>(cv,gs,margin,q,rebuild,qd,cd);
-          } else if (!rebuild) bcc_spread_si4<><<<2*nBlocks,128,0,s>>>(cv,gs,margin,q);
-          else if (onRebuild) bcc_spread_si4<1><<<2*nBlocks,128,0,s>>>(cv,gs,margin,q,rebuild);
-          else bcc_spread_si4<-1><<<2*nBlocks,128,0,s>>>(cv,gs,margin,q,rebuild);
+        if(espP_==4 && bccSpread_==3 && SPREAD_BRICK==2 && !dispOn_ &&
+           try_bcc_brick(cv,gs,margin,q,rebuild,onRebuild,bccSpreadSafeAtoms_,bccSpreadSMs_,s)) {
+          CUDA_CHECK_LAUNCH();
+          return;
+        }
+        if (espP_==4 && (dispOn_ ? espTile_==10 : has_tuned_spread_tile(espTile_)) && SPREAD_BRICK==2 && bccSpread_==3) {
+          float* qd = dispOn_ ? qarrD_.data() : nullptr;
+          const float* cd = dispOn_ ? coefD_.data() : nullptr;
+#define BCC_TUNED_TILE(T) case T: launch_bcc_spread_si4<T>(2*nBlocks,s,cv,gs,margin,q,rebuild,onRebuild,qd,cd); break
+          switch (espTile_) {
+            BCC_TUNED_TILE(8);
+            BCC_TUNED_TILE(9);
+            BCC_TUNED_TILE(10);
+            BCC_TUNED_TILE(11);
+            BCC_TUNED_TILE(12);
+          }
+#undef BCC_TUNED_TILE
         } else if (espP_==3) {if(espTile_==9) BCC_SCATTER_SELECT(3,9);else BCC_SCATTER_SELECT(3,0);}
         else {if(espTile_==10) BCC_SCATTER_SELECT(4,10);else BCC_SCATTER_SELECT(4,0);}
 #undef BCC_SCATTER_SELECT

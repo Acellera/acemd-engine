@@ -74,6 +74,7 @@ class Pme {
   DeviceBuffer<float4> bccBlend_;
   DeviceBuffer<float2> bccPackedGreen_;
   int bccFFT_ = 0, bccSpread_ = 2, bccGather_ = 3;
+  int bccSpreadSafeAtoms_ = 0, bccSpreadSMs_ = 0;
   int bccGatherBox_ = 0;
   bool bccGatherProbe_ = false;
   int espP_ = 0;            // ESP prolate mesh window of P points (0 = B-splines)
