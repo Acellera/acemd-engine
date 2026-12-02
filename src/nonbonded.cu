@@ -1707,13 +1707,14 @@ Nonbonded::Nonbonded(const Topology& top, const NonbondedParams& p, const Box& b
                                    cellMorton_ && !roleOpt && !role3Opt && !roleSortOption &&
                                    !std::getenv("ACEMD_NO_FUSE_REBUILD");
   // Enable the measured policy only for rigid solvent with LJ-inactive H and
-  // the tensorized short-Coulomb/BCC path. Nothing here is used to justify
+  // the tensorized short-Coulomb path. Nothing here is used to justify
   // coverage: the geometry and displacement certificates below do that.
   const bool roleSupported=shortCoulomb_ && nTypes_<=kMaxSharedTypes;
+  const bool prolateRampRoles = p_.allowProlateRampRoles && !std::getenv("ACEMD_NO_FUSE_REBUILD");
+  const bool bccWaterRoles = p_.esp && p_.esp->bcc && p_.esp->P==4 && !p_.esp->bccSI.empty();
   bool autoRole=false;
   if (!roleOpt && !explicitRole3 && !std::getenv("ACEMD_NB_AHEAD") && roleSupported && p_.switching &&
-      (tensor || tensorForWaterRoles) &&
-      p_.esp && p_.esp->bcc && p_.esp->P==4 && !p_.esp->bccSI.empty() && rigidBody.size()==(size_t)n_) {
+      (tensor || tensorForWaterRoles) && (bccWaterRoles || prolateRampRoles) && rigidBody.size()==(size_t)n_) {
     int nInactive=0,nWaterH=0;
     for (int k=0;k<n_;++k) if (!(ljRows_ & (1u<<top.ljType[k]))) {
       ++nInactive;
@@ -1721,8 +1722,9 @@ Nonbonded::Nonbonded(const Topology& top, const NonbondedParams& p, const Box& b
     }
     autoRole=nWaterH>=n_/2 && nWaterH>=.9*nInactive;
   }
-  bool tryAuto3 = false;
-  if (explicitRole || autoRole) {
+  const bool autoProlateRoles = autoRole && prolateRampRoles && !role3Opt;
+  bool tryAuto3 = autoProlateRoles;
+  if (explicitRole || (autoRole && bccWaterRoles)) {
     float dq=(.85f/1.5f)*skin, dl=(.5f/1.5f)*skin, aq=2.25f, al=2.25f, clip=.8f;
     char extra;
     if (explicitRole && (std::sscanf(roleOpt,"%f,%f,%f,%f,%f%c",&dq,&dl,&aq,&al,&clip,&extra)!=5 ||
@@ -1775,6 +1777,9 @@ Nonbonded::Nonbonded(const Topology& top, const NonbondedParams& p, const Box& b
     int nLowO=0;
     for (int a=0;a<n_;++a) nLowO+=(oRows>>top.ljType[a]) & 1u;
     float dq=(.85f/1.5f)*skin,doo=(.22f/1.5f)*skin,da=(.50f/1.5f)*skin;
+    // Keep the Q/Q radius within the rigid O/O radius and bound travel
+    // by the original half skin so the Prolate mesh brick cannot grow.
+    if (autoProlateRoles) dq=std::min({dq,.5f*skin,.5f*(p_.cutoff-electroCut_)+doo});
     float aq=1.75f,ao=1.75f,aa=1.75f,clip=.8f;
     char extra;
     if (explicitRole3 && (std::sscanf(role3Opt,"%f,%f,%f,%f,%f,%f,%f%c",&dq,&doo,&da,&aq,&ao,&aa,&clip,&extra)!=7 ||
@@ -2076,9 +2081,9 @@ void Nonbonded::compute(const float4* pos, float3* force, double* energy, bool w
     return;
   }
   const static bool attemptFuse = std::getenv("ACEMD_NO_FUSE_REBUILD") == nullptr;
-  // fused list rebuild: switched LJ, or LJ-PME's unswitched single cutoff
-  const bool fuse = needsLists && attemptFuse && !withEnergy && p_.esp && (p_.switching || p_.ljpmeBeta > 0.f) &&
-                    nTypes_ <= kMaxSharedTypes;
+  // The unswitched Prolate and LJ-PME routes use one cutoff for both terms.
+  const bool fuse = needsLists && attemptFuse && !withEnergy && p_.esp && nTypes_ <= kMaxSharedTypes &&
+                    (p_.switching || p_.ljpmeBeta > 0.f || p_.fuseUnswitched);
   if (needsLists && !fuse) build_pairs(s);
   float rc2 = p_.cutoff * p_.cutoff;
   const int stride = force_stride();

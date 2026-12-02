@@ -640,16 +640,18 @@ Simulation::Simulation(const EngineInput& in) : cfg_(in.cfg) {
                      (float)alpha};
   np.openmmSwitch = cfg_.openmmswitch;  // default: ACEMD 2's switch over the System's range (the LJ ramp below replaces either)
   np.allPairs = nonperiodic_;
-  np.allowBlackwellTensor = constraints_ && !top_.charmm && top_.vsites.empty() && !in.sys.gb &&
-                           in.restraints.empty() && in.repulsions.empty() && !cfg_.barostat &&
-                           !cfg_.deterministic && !cfg_.fastmode && !cfg_.compactlj && !cfg_.openmmswitch &&
-                           cfg_.minimize == 0 && (cfg_.timestep == 2.0 || cfg_.timestep == 4.0);
+  const bool ordinaryDynamics = constraints_ && !top_.charmm && top_.vsites.empty() && !in.sys.gb &&
+                                in.restraints.empty() && in.repulsions.empty() && !cfg_.barostat &&
+                                !cfg_.deterministic && cfg_.minimize == 0 &&
+                                (cfg_.timestep == 2.0 || cfg_.timestep == 4.0);
+  np.allowBlackwellTensor = ordinaryDynamics && !cfg_.fastmode && !cfg_.compactlj && !cfg_.openmmswitch;
   if (!cfg_.pme) np.rfDielectric = (float)cfg_.rfDielectric;
   const bool esp = cfg_.pme && cfg_.esp;
   // The automatic BCC design is validated up to ACEMD 4's default 9 A cutoff. With a longer LJ cutoff and the LJ
   // switch, its short Coulomb list leaked energy (CHARMM dhfr, 12 A / 10 A switch, 0.5 fs: +1.7 K/ns NVE drift, against
   // +0.03 with the prolate mesh and -0.07 with OpenMM-style PME), so longer cutoffs use the prolate mesh.
   constexpr double kBccMaxCutoff = 9.0;
+  bool bccFallback = false;
   if (esp) {
     const char* cutoffOverride = std::getenv("ACEMD_ELECTRO_CUTOFF");
     const double electroCut = cutoffOverride ? std::stod(cutoffOverride) : cfg_.cutoff;
@@ -703,6 +705,7 @@ Simulation::Simulation(const EngineInput& in) : cfg_(in.cfg) {
         const double rc = kBccFallbackRatio * *hi;
         if (kBccFixedRatio * *hi <= electroCut + 1e-9 && 2 * rc < *lo) {
           esp_ = make_bcc_ortho(boxDims_, rc, w, 1, w, roh, rhh, 0.);
+          bccFallback = true;
           log_printf("# BCC selection: outside the force-budget model, fixed cutoff %.4f A\n", rc);
         }
       }
@@ -731,6 +734,9 @@ Simulation::Simulation(const EngineInput& in) : cfg_(in.cfg) {
                   esp_.bccN, esp_.P, esp_.rc);
     }
     np.esp = &esp_;
+    np.fuseUnswitched = ordinaryDynamics && !cfg_.fastmode && !cfg_.compactlj &&
+                        !cfg_.switching && !cfg_.ljpme && !esp_.bcc &&
+                        cfg_.cutoff > kBccMaxCutoff && esp_.rc == cfg_.cutoff;
   }
   if (cfg_.compactlj && esp && cfg_.switching &&
       cfg_.cutoff == kLJOriginalCut && cfg_.switchdist == kLJOriginalSwitch &&
@@ -746,7 +752,9 @@ Simulation::Simulation(const EngineInput& in) : cfg_(in.cfg) {
     np.pairlist -= np.cutoff - kLJCompactCut;
     np.cutoff = kLJCompactCut;
     np.switchdist = kLJCompactSwitch;
-    if (std::getenv("ACEMD_NO_SHARED_LJ")==nullptr && top_.nLjTypes<=32 && esp_.rc<kLJSharedCut) {
+    // On the unrestricted BCC fit, prefer the compact switch that
+    // preserves the attractive moment of each LJ pair independently.
+    if (!bccFallback && std::getenv("ACEMD_NO_SHARED_LJ")==nullptr && top_.nLjTypes<=32 && esp_.rc<kLJSharedCut) {
       double estimate;
       const float a=shared_lj_alpha(top_,boxDims_,kLJSharedSwitch,kLJSharedCut,np.corrSwitchdist,np.corrCutoff,estimate);
       if (estimate<=kLJCompactBudget) {
@@ -763,6 +771,8 @@ Simulation::Simulation(const EngineInput& in) : cfg_(in.cfg) {
       log_printf("# Moment-preserving ordinary LJ switch %.3f–%.3f A, list %.3f A (compactlj off disables)\n",
                   np.switchdist, np.cutoff, np.pairlist);
   }
+  np.allowProlateRampRoles = ordinaryDynamics && np.sharedRamp && !esp_.bcc &&
+                             !std::getenv("ACEMD_PROLATE_RAMP_RC");
   double ljpmeBeta = 0.0;
   if (cfg_.ljpme) {
     ljpmeBeta = dispersion_beta(cfg_.cutoff, cfg_.ljpmetolerance);

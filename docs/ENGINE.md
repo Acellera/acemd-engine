@@ -86,8 +86,9 @@ c++ -std=c++17 -O3 -Isrc tests/test_bcc_ortho.cpp src/{prolate,bcc_ortho}.cpp -o
   all-pairs kernel for small, triclinic and non-periodic systems.
 - Precision: positions are float (+ float low words in mixed precision), forces float, energies double.
 - The defaults: force-budget BCC cutoff with the composed near split, CHARMM's LJ switching function
-  (`ACEMD_OPENMM_SWITCH=1`: OpenMM's), no LJ ramp, M-SHAKE water. `fastmode` (a run setting, off by default) adds
-  the approximations that failed a test at the time: the LJ ramp and the 7.5 A prolate direct space.
+  (`ACEMD_OPENMM_SWITCH=1`: OpenMM's), no LJ ramp, M-SHAKE water. The optional `fastmode` setting uses a shorter
+  ordinary LJ switch or ramp and a 7.5 A Coulomb cutoff with a finer Prolate mesh. The automatic BCC fallback to
+  the unrestricted fit uses the compact switch. That switch preserves each LJ pair's attractive moment.
 - The library and its C functions keep the prefix `acemd5` (`libacemd5.so`, `acemd5_create`, ...): ACEMD 5 loads this
   library unchanged.
 
@@ -111,22 +112,23 @@ c++ -std=c++17 -O3 -Isrc tests/test_bcc_ortho.cpp src/{prolate,bcc_ortho}.cpp -o
 
 ## Open work
 
-**Features without a test here.** The checks cover AMBER force fields with three-site water in rectangular boxes of
-62 to 109 A, PME with a 9 A cutoff, Langevin NVT and NVE at 4 and 2 fs, in mixed and single precision. The engine
-also implements what follows, and nothing in this repository would notice if a change broke it. A pull request that
-adds such a test (a measurement against OpenMM with a limit, as in `tools/check.py`) is as welcome as one that adds
-speed, and until a feature has a test, leave its code path as it is:
+**Features without a test here.** The checks cover AMBER force fields with three-site water in rectangular boxes,
+PME with a 9 A cutoff, Langevin NVT and NVE at 4 and 2 fs, in mixed and single precision. `tests/test_fastmode.py`
+also checks the shared LJ ramp, the compact switch, and the 7.5 A Prolate ramp in a 120 A elongated water box.
+It checks switched cutoffs of 8 A with BCC and 10 and 12 A with Prolate, and unswitched Prolate cutoffs of
+10 and 12 A. The engine also implements the features below. Add a test with a measured limit before changing
+their code paths.
 
 - CHARMM terms: Urey-Bradley, CMAP, harmonic impropers, NBFIX (tabulated LJ);
 - triclinic boxes, small boxes and non-periodic systems (the all-pairs kernel, B-spline PME);
-- boxes outside the two-mesh scheme (longer than 113 A, elongated), cutoffs other than 9 A;
+- box shapes and cutoff or switch ranges outside the tested cases;
 - the Monte Carlo barostats (isotropic, anisotropic, membrane);
 - implicit solvent (HCT, OBC1, OBC2);
 - virtual sites (four-site water);
 - minimization;
 - positional restraints and the repulsion force (`restraints.cu`; the binding here does not pass them);
 - flexible molecules (no constraints) and time steps other than 2 and 4 fs;
-- restart from `restart.chk`, the XTC writer, the deterministic mode, `fastmode`, LJ-PME.
+- restart from `restart.chk`, the XTC writer, the deterministic mode, LJ-PME.
 
 **Open problems.** The cause of ApoA1's energy drift at 4 fs; why ApoA1 gains less over OpenMM than the proteins do; two-mesh grids
 larger than 32^3 for larger boxes; the prolate mesh for boxes the two meshes do not cover; the thermostatted step.
