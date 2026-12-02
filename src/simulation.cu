@@ -640,6 +640,7 @@ Simulation::Simulation(const EngineInput& in) : cfg_(in.cfg) {
                      (float)alpha};
   np.openmmSwitch = cfg_.openmmswitch;  // default: ACEMD 2's switch over the System's range (the LJ ramp below replaces either)
   np.allPairs = nonperiodic_;
+  np.deterministic = cfg_.deterministic;
   np.allowBlackwellTensor = constraints_ && !top_.charmm && top_.vsites.empty() && !in.sys.gb &&
                            in.restraints.empty() && in.repulsions.empty() && !cfg_.barostat &&
                            !cfg_.deterministic && !cfg_.fastmode && !cfg_.compactlj && !cfg_.openmmswitch &&
