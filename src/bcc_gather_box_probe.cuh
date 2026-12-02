@@ -34,7 +34,7 @@ static bool launch_gather_box_fit(CellView cv, float3 gs, float3 margin,
   if(gather_extent(cv.nc.x,BX,margin.x)>TX || gather_extent(cv.nc.y,BY,margin.y)>TY ||
      gather_extent(cv.nc.z,BZ,margin.z)>TZ) return false;
   const int b=((cv.nc.x+BX-1)/BX)*((cv.nc.y+BY-1)/BY)*((cv.nc.z+BZ-1)/BZ);
-  bcc_gather_box<BLOCK,PAIRED,BX,BY,BZ,TX,TY,TZ><<<b,BLOCK,0,s>>>(cv,gs,q,scal,f,n,margin);
+  launch_bcc_gather(bcc_gather_box<BLOCK,PAIRED,BX,BY,BZ,TX,TY,TZ>,b,BLOCK,s,cv,gs,q,scal,f,n,margin);
   return true;
 }
 

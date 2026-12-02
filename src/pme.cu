@@ -481,6 +481,29 @@ __global__ void __launch_bounds__(BLOCK, 512/BLOCK) esp_force_brick_kernel(CellV
 }
 #include "bcc_assignment.cuh"
 #include "bcc_gather_box.cuh"
+// Keep the wide FFT launches at PME priority. Gather can share the
+// normal priority of direct-space work once the transform is complete.
+template<bool NormalPriority=true,class Kernel,class... Args>
+static void launch_bcc_gather(Kernel kernel,int blocks,int threads,cudaStream_t stream,Args... args) {
+  if constexpr(NormalPriority) {
+    int normal,high;
+    CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&normal,&high));
+    if (normal!=high) {
+      cudaLaunchAttribute priority{};
+      priority.id=cudaLaunchAttributePriority;
+      priority.val.priority=normal;
+      cudaLaunchConfig_t cfg{};
+      cfg.gridDim=dim3(blocks);
+      cfg.blockDim=dim3(threads);
+      cfg.stream=stream;
+      cfg.attrs=&priority;
+      cfg.numAttrs=1;
+      CUDA_CHECK(cudaLaunchKernelEx(&cfg,kernel,args...));
+      return;
+    }
+  }
+  kernel<<<blocks,threads,0,stream>>>(args...);
+}
 #include "bcc_gather_box_probe.cuh"
 
 // 5. PmeKSpace_compute_energy_kernel: block (k1, k2), thread k3 <= K3/2
@@ -1006,8 +1029,8 @@ void Pme::finish(const CellView& cv, const Box& box, float3* force, bool withFor
         }
         if(espP_==4 && bccGatherBox_>0 && !std::getenv("ACEMD_NO_CACHED_GATHER") &&
            launch_gather_box(bccGatherBox_,cv,gs,margin,q,scal,force,n_,s)) return;
-#define SI_GATHER(P,BLOCK,PAIR) bcc_gather_kernel<BLOCK,PAIR,P,true><<<b,BLOCK,0,s>>>(cv,gs,q,scal,force,n_,margin)
-#define SI_GATHER_UNCACHED(P) bcc_gather_kernel<256,true,P,true,false><<<b,256,0,s>>>(cv,gs,q,scal,force,n_,margin)
+#define SI_GATHER(P,BLOCK,PAIR) launch_bcc_gather<P==4>(bcc_gather_kernel<BLOCK,PAIR,P,true>,b,BLOCK,s,cv,gs,q,scal,force,n_,margin,nullptr,nullptr)
+#define SI_GATHER_UNCACHED(P) launch_bcc_gather<P==4>(bcc_gather_kernel<256,true,P,true,false>,b,256,s,cv,gs,q,scal,force,n_,margin,nullptr,nullptr)
 #define SI_GATHER_PICK(P) do { if(espTile_>10 || std::getenv("ACEMD_NO_CACHED_GATHER")) SI_GATHER_UNCACHED(P); else if(bccGather_==1) SI_GATHER(P,128,true); else if(bccGather_==2) SI_GATHER(P,128,false); else if(bccGather_==4) SI_GATHER(P,64,false); else if(bccGather_==5) SI_GATHER(P,256,false); else SI_GATHER(P,256,true); } while(0)
         if (dispOn_) {
           if (espTile_>10 || std::getenv("ACEMD_NO_CACHED_GATHER")) fail("LJ-PME BCC dispersion needs the cached gather");
