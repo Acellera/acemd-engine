@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <map>
 #include <set>
+#include <type_traits>
 
 #include <curand_kernel.h>
 
@@ -534,6 +535,158 @@ __global__ void drift_positions_kernel(KindRanges r, int waterMshake,
   }
 }
 
+// Keep the high position words through the solve. For mixed NVE, reread
+// the low words at write-back to shorten their lifetime. The clusters own
+// disjoint atoms, and each thread reads the old word before writing it.
+template <int NC, bool Water, bool Middle, bool Mixed>
+__device__ __forceinline__ void drift_cluster_fast(const ConstraintCluster& cluster, float4* pos,
+                                                  float4* posLo, float4* vel, const float4* force,
+                                                  float dt, int* failed, const MiddleParams& m) {
+  constexpr int NA = Layout<NC,Water>::kAtoms;
+  float4 x[NA], old[NA], v[NA], high[NA], low[NA];
+  ConstraintCluster local = cluster;
+  const float4 origin = pos[cluster.atom[0]];
+  const float4 originLo = Mixed ? posLo[cluster.atom[0]] : make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+  for (int i = 0; i < NA; ++i) {
+    const int atom = cluster.atom[i];
+    const float4 p = i == 0 ? origin : pos[atom];
+    const float4 lo = Mixed ? (i == 0 ? originLo : posLo[atom]) : make_float4(0.f, 0.f, 0.f, 0.f);
+    high[i] = p;
+    if constexpr (Middle && Mixed) low[i] = lo;
+    if (i == 0) {
+      old[i] = make_float4(0.f, 0.f, 0.f, p.w);
+    } else {
+      old[i] = make_float4((p.x-origin.x)+(lo.x-originLo.x), (p.y-origin.y)+(lo.y-originLo.y),
+                           (p.z-origin.z)+(lo.z-originLo.z), p.w);
+    }
+    v[i] = vel[atom];
+    const float4 f = force[atom];
+    local.atom[i] = i;
+    const float k = (Middle ? 1.f : .5f) * dt * v[i].w;
+    v[i].x += k*f.x; v[i].y += k*f.y; v[i].z += k*f.z;
+    if constexpr (!Middle)
+      x[i] = make_float4(old[i].x+dt*v[i].x, old[i].y+dt*v[i].y, old[i].z+dt*v[i].z, old[i].w);
+  }
+  if constexpr (Middle) {
+    mshake_velocities<NC,Water>(local, old, v, failed);
+    const float h = .5f*dt;
+    const float noise = (1.f-m.a*m.a)*m.kT;
+#pragma unroll
+    for (int i = 0; i < NA; ++i) {
+      curandStatePhilox4_32_10_t state;
+      curand_init(m.seed, (unsigned long long)cluster.atom[i], (*m.step)*4ull, &state);
+      const float4 xi = curand_normal4(&state);
+      const float4 before = v[i];
+      const float sigma = sqrtf(noise*before.w);
+      v[i].x = m.a*before.x + sigma*xi.x;
+      v[i].y = m.a*before.y + sigma*xi.y;
+      v[i].z = m.a*before.z + sigma*xi.z;
+      x[i] = make_float4(old[i].x+h*(before.x+v[i].x), old[i].y+h*(before.y+v[i].y),
+                          old[i].z+h*(before.z+v[i].z), old[i].w);
+    }
+  }
+  mshake_positions<NC,Water>(local, x, old, v, dt, failed);
+#pragma unroll
+  for (int i = 0; i < NA; ++i) {
+    const int atom = cluster.atom[i];
+    const float dx = x[i].x-old[i].x, dy = x[i].y-old[i].y, dz = x[i].z-old[i].z;
+    float4 p = high[i];
+    if constexpr (Mixed) {
+      float4 lo = Middle ? low[i] : __ldca(posLo+atom);
+      ff_add3(p, lo, dx, dy, dz);
+      posLo[atom] = lo;
+    } else {
+      p.x += dx; p.y += dy; p.z += dz;
+    }
+    pos[atom] = p;
+    vel[atom] = v[i];
+  }
+}
+
+template <int NC, bool Mixed>
+__device__ __noinline__ void drift_star_nve(const ConstraintCluster& c, float4* pos, float4* posLo,
+                                            float4* vel, const float4* force, float dt, int* failed) {
+  drift_cluster_fast<NC,false,false,Mixed>(c,pos,posLo,vel,force,dt,failed,MiddleParams{});
+}
+
+template <bool Middle, bool Mixed>
+__global__ void __launch_bounds__(256)
+drift_positions_fast(KindRanges r, const ConstraintCluster* __restrict__ clusters,
+                     int freeBase, int nFree, const int* __restrict__ freeAtoms,
+                     float4* pos, float4* posLo, float4* vel, const float4* force,
+                     float dt, int* failed, unsigned long long* step, int* resetFlag, MiddleParams m) {
+  const int t = blockIdx.x*blockDim.x + threadIdx.x;
+  if (t == 0) {
+    if constexpr (!Middle) ++*step;
+    if (resetFlag) *resetFlag = 0;
+  }
+  if (t >= r.first[5]) {
+    if (t >= freeBase && t < freeBase+nFree) {
+      const int a = freeAtoms[t-freeBase];
+      float4 p = pos[a], v = vel[a];
+      const float4 f = force[a];
+      float3 d;
+      if constexpr (Middle) {
+        d = middle_kick_drift(a,v,f,dt,m);
+      } else {
+        const float k = .5f*dt*v.w;
+        v.x += k*f.x; v.y += k*f.y; v.z += k*f.z;
+        // Round the NVE drift before adding it, as in the original free-atom path.
+        d = make_float3(__fmul_rn(dt,v.x), __fmul_rn(dt,v.y), __fmul_rn(dt,v.z));
+      }
+      if constexpr (Mixed) {
+        float4 lo = posLo[a];
+        ff_add3(p, lo, d.x, d.y, d.z);
+        posLo[a] = lo;
+      } else {
+        p.x += d.x; p.y += d.y; p.z += d.z;
+      }
+      pos[a] = p;
+      vel[a] = v;
+    }
+    return;
+  }
+  const ConstraintCluster& c = clusters[t];
+  switch (kind_of(r,t)) {
+    case 0: drift_cluster_fast<3,true,Middle,Mixed>(c,pos,posLo,vel,force,dt,failed,m); break;
+    case 1: drift_cluster_fast<1,false,Middle,Mixed>(c,pos,posLo,vel,force,dt,failed,m); break;
+    case 2: drift_cluster_fast<2,false,Middle,Mixed>(c,pos,posLo,vel,force,dt,failed,m); break;
+    case 3:
+      if constexpr (Middle) drift_cluster_fast<3,false,Middle,Mixed>(c,pos,posLo,vel,force,dt,failed,m);
+      else drift_star_nve<3,Mixed>(c,pos,posLo,vel,force,dt,failed);
+      break;
+    default:
+      if constexpr (Middle) drift_cluster_fast<4,false,Middle,Mixed>(c,pos,posLo,vel,force,dt,failed,m);
+      else drift_star_nve<4,Mixed>(c,pos,posLo,vel,force,dt,failed);
+      break;
+  }
+}
+
+template <bool Middle, bool Mixed>
+int drift_block_size() {
+  // CUDA devices can differ across simulations hosted by the same thread.
+  static thread_local int lastDevice = -1;
+  static thread_local int selected = 0;
+  int device;
+  CUDA_CHECK(cudaGetDevice(&device));
+  if (lastDevice == device) return selected;
+  auto kernel = drift_positions_fast<Middle,Mixed>;
+  int bestThreads = 0;
+  for (int block : {64,128,256}) {
+    int resident;
+    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&resident,kernel,block,0));
+    // Keep the smaller CTA when the sizes have equal resident warps.
+    if (resident*block > bestThreads) {
+      bestThreads = resident*block;
+      selected = block;
+    }
+  }
+  if (selected == 0) fail("No supported constrained drift block size");
+  lastDevice = device;
+  return selected;
+}
+
 __global__ void velocities_kernel(KindRanges r, int waterMshake, const ConstraintCluster* __restrict__ clusters,
                                   const float4* __restrict__ pos, float4* vel, int* failed) {
   int t = blockIdx.x * blockDim.x + threadIdx.x;
@@ -683,7 +836,21 @@ void Constraints::kick_drift(float4* pos, float4* posLo, float4* vel, const floa
   for(int k=0;k<6;++k) r.first[k]=first_[k];
   const int fb=(n_+31)&~31;
   const int nf=(int)freeAtoms_.size();
-  const int block=std::getenv("ACEMD_FUSED_BLOCK")?std::atoi(std::getenv("ACEMD_FUSED_BLOCK")):64;
+  const char* blockOverride = std::getenv("ACEMD_FUSED_BLOCK");
+  if (!blockOverride && waterMshake_ == 1 && (posLo || !m.on)) {
+    auto launch = [&](auto middle, auto mixed) {
+      constexpr bool Middle = decltype(middle)::value, Mixed = decltype(mixed)::value;
+      const int block = drift_block_size<Middle,Mixed>();
+      drift_positions_fast<Middle,Mixed><<<blocks_for(fb+nf,block),block,0,s>>>(
+          r,clusters_.data(),fb,nf,freeAtoms_.data(),pos,posLo,vel,force,dt_,failed_.data(),step,resetFlag,m);
+    };
+    if (m.on) launch(std::true_type{}, std::true_type{});
+    else if (posLo) launch(std::false_type{}, std::true_type{});
+    else launch(std::false_type{}, std::false_type{});
+    CUDA_CHECK_LAUNCH();
+    return;
+  }
+  const int block = blockOverride ? std::atoi(blockOverride) : 64;
   drift_positions_kernel<<<blocks_for(fb+nf,block),block,0,s>>>(r,waterMshake_,clusters_.data(),fb,nf,
     freeAtoms_.data(),pos,posLo,vel,force,dt_,failed_.data(),step,resetFlag,m);
   CUDA_CHECK_LAUNCH();
