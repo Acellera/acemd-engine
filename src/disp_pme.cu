@@ -93,6 +93,22 @@ __device__ __forceinline__ float select_weight(const float (&value)[P], int k) {
   return result;
 }
 
+template <int P, bool Fixed>
+__device__ __forceinline__ void spread_weights(const float (&f)[3], float (&tx)[P],
+                                               float (&ty)[P], float (&tz)[P]) {
+  if constexpr (Fixed) {
+    // Preserve the weights before conversion to fixed point.
+    float unused[P];
+    bspline<P>(f[0], tx, unused);
+    bspline<P>(f[1], ty, unused);
+    bspline<P>(f[2], tz, unused);
+  } else {
+    spline_values<P>(f[0], tx);
+    spline_values<P>(f[1], ty);
+    spline_values<P>(f[2], tz);
+  }
+}
+
 // One warp per active atom. Consecutive lanes cover consecutive points in
 // the stencil, with its grid's contiguous axis varying fastest.
 template <int P, bool Fixed>
@@ -106,17 +122,7 @@ __global__ void disp_spread_kernel(int nActive, const int* __restrict__ active, 
   int b[3];
   float f[3], tx[P], ty[P], tz[P];
   frac(pos[a], invL, r, K, b, f);
-  if constexpr (Fixed) {
-    // Preserve the weights before conversion to fixed point.
-    float unused[P];
-    bspline<P>(f[0], tx, unused);
-    bspline<P>(f[1], ty, unused);
-    bspline<P>(f[2], tz, unused);
-  } else {
-    spline_values<P>(f[0], tx);
-    spline_values<P>(f[1], ty);
-    spline_values<P>(f[2], tz);
-  }
+  spread_weights<P, Fixed>(f, tx, ty, tz);
   for (int p = lane; p < P * P * P; p += 32) {
     const int row = p / P;
     const int i = row / P, j = row % P, k = p % P;
@@ -157,6 +163,47 @@ __global__ void disp_kspace_kernel(int3 K, int nz, const float* __restrict__ G, 
 
 __device__ __forceinline__ int wrap_mesh_index(int k, int length) {
   return k < length ? k : k - length;
+}
+
+// Two atoms per warp. Each half warp scatters three contiguous rows of the
+// y/z plane. Its first two rows also handle the other two rows of the
+// stencil. Reuse these offsets and weights across all five x planes.
+template <bool Fixed>
+__global__ void disp_spread_planes5(int size, const int* __restrict__ active, const float4* __restrict__ pos,
+                                    const float* __restrict__ coeff, float3 invL, float3 r, int3 K,
+                                    float* grid, unsigned long long* gridFixed) {
+  constexpr int P = 5, Rows = 3;
+  const int t = blockIdx.x * blockDim.x + threadIdx.x, w = t / 16, lane = threadIdx.x % 16;
+  if (w >= size || lane >= P * Rows) return;
+  const int a = active[w], j = lane / P, k = lane % P;
+  const float ca = coeff[a];
+  int b[3];
+  float f[3], tx[P], ty[P], tz[P];
+  frac(pos[a], invL, r, K, b, f);
+  spread_weights<P, Fixed>(f, tx, ty, tz);
+  const int z = wrap_mesh_index(b[2] + k, K.z);
+  const float wz = select_weight(tz, k);
+  const size_t yz = (size_t)wrap_mesh_index(b[1] + j, K.y) * K.z + z;
+  const float wy = select_weight(ty, j);
+  const bool secondRow = j + Rows < P;
+  size_t yz2 = 0;
+  float wy2 = 0.f;
+  if (secondRow) {
+    yz2 = (size_t)wrap_mesh_index(b[1] + j + Rows, K.y) * K.z + z;
+    wy2 = select_weight(ty, j + Rows);
+  }
+#pragma unroll
+  for (int i = 0; i < P; ++i) {
+    const size_t plane = (size_t)wrap_mesh_index(b[0] + i, K.x) * K.y * K.z;
+    const float cx = ca * tx[i], v = (cx * wy) * wz;
+    if constexpr (Fixed) det_add(gridFixed + plane + yz, v);
+    else atomicAdd(grid + plane + yz, v);
+    if (secondRow) {
+      const float v2 = (cx * wy2) * wz;
+      if constexpr (Fixed) det_add(gridFixed + plane + yz2, v2);
+      else atomicAdd(grid + plane + yz2, v2);
+    }
+  }
 }
 
 // Contract the mesh along z, then y, then x.
@@ -359,7 +406,7 @@ DispPme::~DispPme() {
   if (bwd_) cufftDestroy(bwd_);
 }
 
-void DispPme::compute(const CellView&, const float4* pos, float3* force, double* energy, bool withEnergy,
+void DispPme::compute(const CellView& cv, const float4* pos, float3* force, double* energy, bool withEnergy,
                       cudaStream_t s) {
   const int3 K = make_int3(K_[0], K_[1], K_[2]);
   const int nz = K_[2] / 2 + 1, total = K_[0] * K_[1] * nz;
@@ -369,10 +416,14 @@ void DispPme::compute(const CellView&, const float4* pos, float3* force, double*
   }
   auto* fixed = gridFixed_.size() ? gridFixed_.data() : nullptr;
   if (!fixed) grid_.zero(s);
-  auto spread = order_ == 4 ? (fixed ? disp_spread_kernel<4, true> : disp_spread_kernel<4, false>)
+  // The mesh is hidden behind the all-pairs kernel on the small-box path.
+  const bool planes = order_ == 5 && cv.nSlots > 0;
+  auto spread = planes ? (fixed ? disp_spread_planes5<true> : disp_spread_planes5<false>)
+              : order_ == 4 ? (fixed ? disp_spread_kernel<4, true> : disp_spread_kernel<4, false>)
                             : (fixed ? disp_spread_kernel<5, true> : disp_spread_kernel<5, false>);
-  spread<<<blocks_for((long)nActive_ * 32, 128), 128, 0, s>>>(nActive_, active_.data(), pos, c_.data(), invL_, rOff_,
-                                                           K, grid_.data(), fixed);
+  const int lanes = planes ? 16 : 32;
+  spread<<<blocks_for((long)nActive_ * lanes, 128), 128, 0, s>>>(nActive_, active_.data(), pos, c_.data(), invL_, rOff_,
+                                                              K, grid_.data(), fixed);
   if (fixed) {
     const int ng = (int)grid_.size();
     det_to_float_kernel<<<blocks_for(ng, 256), 256, 0, s>>>(ng, fixed, grid_.data());
