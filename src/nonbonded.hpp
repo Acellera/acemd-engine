@@ -39,6 +39,7 @@ struct NonbondedParams {
   float ljpmeBeta = 0.f;     // > 0: LJ-PME direct space (geometric dispersion correction; LJ not switched)
   float rfDielectric = 0.f;  // > 0 with alpha == 0: OpenMM's reaction field (CutoffPeriodic) instead of plain truncation
   bool allPairs = false;     // non-periodic system: all-pairs kernel regardless of the box
+  bool deterministic = false;
   bool allowBlackwellTensor = false;  // allow automatic tensor lists for the rigid-water role plan
 };
 
@@ -124,6 +125,7 @@ class Nonbonded {
 
   int n_;
   bool small_ = false;
+  bool smallTiles_ = false;
   bool initialWorkOrderReady_ = false;
   DeviceBuffer<int> cellOrder_;
   bool cellMorton_ = true;  // order atoms in a cell along a Morton curve (ACEMD_CELL_ORDER=index: by atom index)

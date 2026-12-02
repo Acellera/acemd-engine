@@ -3,6 +3,7 @@
 
 #include <cuda_fp16.h>
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -1137,6 +1138,175 @@ __global__ void small_pairs_kernel(int n, const float4* __restrict__ pos, const 
   }
 }
 
+constexpr int kSmallTile = 32;
+constexpr unsigned kSmallWarpMask = 0xffffffffu;
+
+struct SmallPairArgs {
+  int n, nTypes;
+  long long tiles;
+  float rc2;
+  Box box;
+  const float4* pos;
+  const float* charge;
+  const int* type;
+  const float2* lj;
+  const int* exclStart;
+  const int* excl;
+};
+
+__device__ __forceinline__ long long small_triangle(int row) { return (long long)row * (row + 1) / 2; }
+
+// One kernel initializes all force planes with the existing exclusions and scaled 1-4 corrections.
+// This also initializes atoms whose ordinary pairs are all excluded or outside the cutoff.
+template <bool E>
+__global__ void small_corrections_kernel(int n, const float4* pos, Box box, const int* corrStart, const int* corrRigid,
+                                         const int* corrAtom, const float4* corrParam, float* force, double* energy) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  float eVdw = 0.f, eElec = 0.f;
+  const float3 f = corrections_for<E, false>(i, corrStart, corrRigid, corrAtom, corrParam, pos, box, eVdw, eElec);
+  force[i] = f.x;
+  force[n + i] = f.y;
+  force[2 * n + i] = f.z;
+  if constexpr (E) {
+    atomicAdd(energy + kEElec, (double)eElec);
+    atomicAdd(energy + kEVdw, (double)eVdw);
+  }
+}
+
+__device__ __forceinline__ void add_small_force(float* force, int i, int n, float3 f) {
+  atomicAdd(force + i, f.x);
+  atomicAdd(force + n + i, f.y);
+  atomicAdd(force + 2 * n + i, f.z);
+}
+
+template <bool E, bool Periodic, bool Ewald, bool Switch, bool SharedLJ>
+__global__ void small_pairs_tile_kernel(SmallPairArgs args, float* force, double* energy) {
+  extern __shared__ float2 smallLJ[];
+  if constexpr (SharedLJ) {
+    for (int k = threadIdx.x; k < args.nTypes * args.nTypes; k += blockDim.x) smallLJ[k] = args.lj[k];
+    __syncthreads();
+  }
+  const long long tile = (long long)blockIdx.x * (blockDim.x / kSmallTile) + threadIdx.x / kSmallTile;
+  if (tile >= args.tiles) return;
+  int row = (int)(sqrtf(2.f * (float)tile + .25f) - .5f);
+  // Correct floating-point rounding at the ends of the triangular rows.
+  while (small_triangle(row) > tile) --row;
+  while (small_triangle(row + 1) <= tile) ++row;
+  const int lane = threadIdx.x & (kSmallTile - 1);
+  const int i = (int)(tile - small_triangle(row)) * kSmallTile + lane;
+  const int jBase = kSmallTile * row, jOwner = jBase + lane;
+  const int src = (lane + 1) & (kSmallTile - 1);
+  const float4 pi = i < args.n ? args.pos[i] : float4{};
+  const float qi = i < args.n ? args.charge[i] : 0.f;
+  const int ti = i < args.n ? args.type[i] : 0;
+  const float2* lj = (SharedLJ ? smallLJ : args.lj) + ti * args.nTypes;
+  float4 pj{};
+  int tj = 0;
+  if (jOwner < args.n) {
+    pj = args.pos[jOwner];
+    pj.w = args.charge[jOwner];
+    tj = args.type[jOwner];
+  }
+
+  unsigned exMask = 0;
+  if (i < args.n) {
+    for (int k = args.exclStart[i], end = args.exclStart[i + 1]; k < end; ++k) {
+      const int jLane = args.excl[k] - jBase;
+      if (jLane >= kSmallTile) break;
+      if (jLane >= 0) exMask |= 1u << jLane;
+    }
+  }
+  float3 fi{}, fj{};
+  float eVdw = 0.f, eElec = 0.f;
+  for (int step = 0; step < kSmallTile; ++step) {
+    const int jLane = (lane + step) & (kSmallTile - 1), j = jBase + jLane;
+    if (i < j && j < args.n && !(exMask & (1u << jLane))) {
+      float3 dr = sub(pj, pi);
+      if constexpr (Periodic) dr = min_image(dr, args.box);
+      const float r2 = dot(dr, dr);
+      if (r2 < args.rc2) {
+        const float ir = rsqrtf(r2), ir2 = ir * ir, ir6 = ir2 * ir2 * ir2;
+        const float c = qi * pj.w;
+        float el, dw;
+        if constexpr (Ewald) {
+          const float a = cK.alpha * (r2 * ir);
+          el = c * erfcf(a) * ir;
+          dw = -(c * 1.1283791671f * cK.alpha * __expf(-a * a) + el) * ir2 + 2.f * c * cK.krf;
+        } else {
+          el = c * ir;
+          dw = -el * ir2 + 2.f * c * cK.krf;
+        }
+        const float2 ab = lj[tj];
+        float elj = ir6 * (ab.x * (1.f / 12.f) * ir6 - ab.y * (1.f / 6.f));
+        float dwLJ = ir2 * (ir6 * (ab.y - ab.x * ir6));
+        if constexpr (Switch) {
+          if (cK.swPoly) {
+            const float x = fmaxf(r2 * ir - cK.swR, 0.f) * cK.swInvW;
+            const float S = x * x * x;
+            const float sw = fmaf(S, fmaf(x, fmaf(-6.f, x, 15.f), -10.f), 1.f);
+            const float dS = x * x * fmaf(x, fmaf(-30.f, x, 60.f), -30.f) * cK.swInvW;
+            dwLJ = sw * dwLJ + dS * ir * elj;
+            elj *= sw;
+          } else {
+            const float u = fmaxf(r2 - cK.sw2, 0.f) * cK.invd, v = 1.f - u;
+            const float S = v * v * fmaf(2.f, u, 1.f), dSr = -12.f * u * v * cK.invd * (1.f / 12.f) * 12.f;
+            dwLJ = S * dwLJ + dSr * elj;
+            elj *= S;
+          }
+        }
+        dw += dwLJ;
+        fi.x += dw * dr.x; fi.y += dw * dr.y; fi.z += dw * dr.z;
+        fj.x -= dw * dr.x; fj.y -= dw * dr.y; fj.z -= dw * dr.z;
+        if constexpr (E) {
+          el += c * fmaf(cK.krf, r2, -cK.crf);
+          eVdw += elj;
+          eElec += el;
+        }
+      }
+    }
+    // Rotate the force sum with its atom. After 32 rotations each sum returns to the original lane.
+    pj = make_float4(__shfl_sync(kSmallWarpMask, pj.x, src), __shfl_sync(kSmallWarpMask, pj.y, src),
+                     __shfl_sync(kSmallWarpMask, pj.z, src), __shfl_sync(kSmallWarpMask, pj.w, src));
+    tj = __shfl_sync(kSmallWarpMask, tj, src);
+    fj = make_float3(__shfl_sync(kSmallWarpMask, fj.x, src), __shfl_sync(kSmallWarpMask, fj.y, src),
+                     __shfl_sync(kSmallWarpMask, fj.z, src));
+  }
+  if (i < args.n) add_small_force(force, i, args.n, fi);
+  if (jOwner < args.n) add_small_force(force, jOwner, args.n, fj);
+  if constexpr (E) {
+    double vdw = eVdw, elec = eElec;
+    for (int offset = kSmallTile / 2; offset > 0; offset /= 2) {
+      vdw += __shfl_down_sync(kSmallWarpMask, vdw, offset);
+      elec += __shfl_down_sync(kSmallWarpMask, elec, offset);
+    }
+    if (lane == 0) {
+      atomicAdd(energy + kEElec, elec);
+      atomicAdd(energy + kEVdw, vdw);
+    }
+  }
+}
+
+using SmallPairKernelPtr = void (*)(SmallPairArgs, float*, double*);
+
+template <bool E, bool Periodic, bool Ewald>
+SmallPairKernelPtr choose_small_tile(bool switching, bool shared) {
+  if (switching)
+    return shared ? small_pairs_tile_kernel<E, Periodic, Ewald, true, true>
+                  : small_pairs_tile_kernel<E, Periodic, Ewald, true, false>;
+  return shared ? small_pairs_tile_kernel<E, Periodic, Ewald, false, true>
+                : small_pairs_tile_kernel<E, Periodic, Ewald, false, false>;
+}
+
+template <bool E>
+SmallPairKernelPtr small_tile_kernel(const NonbondedParams& p, bool shared) {
+  if (p.alpha != 0.f) return choose_small_tile<E, true, true>(p.switching, shared);
+  if constexpr (!E) {
+    if (p.allPairs) return choose_small_tile<E, false, false>(p.switching, shared);
+  }
+  return choose_small_tile<E, true, false>(p.switching, shared);
+}
+
 template <bool E, bool ESP, bool SWITCH, bool LJS, bool Fused = false, bool ShortCoulomb = false, bool Tensor=false, bool SharedRamp=false, bool Ext=true,
           bool Role3=false, bool QRows=false, bool Triangle=false, bool Square=false>
 __global__ void __launch_bounds__(32 * kPairWarps, 8)
@@ -1652,13 +1822,20 @@ Nonbonded::Nonbonded(const Topology& top, const NonbondedParams& p, const Box& b
     if (p_.esp) fail("internal: small boxes use the Gaussian Ewald split");
     if (2 * p_.cutoff > std::min({box.L.x, box.L.y, box.L.z})) fail("the cutoff must be at most half the box edge");
     small_ = true;
+    smallTiles_ = !p_.deterministic;
+    // The symmetric pair traversal needs the same LJ parameters in both directions.
+    for (int i = 0; i < nTypes_ && smallTiles_; ++i)
+      for (int j = 0; j < i; ++j) {
+        const float2 a = lj[i * nTypes_ + j], b = lj[j * nTypes_ + i];
+        if (a.x != b.x || a.y != b.y) { smallTiles_ = false; break; }
+      }
     nCells_ = 0;
     std::vector<int> id(n_);
     for (int a = 0; a < n_; ++a) id[a] = a;
     cellSlot_.upload(id);
     status_.resize(kNumStatus);
     status_.zero();
-    log_printf("# Nonbonded: small box, all-pairs kernel (%d atoms)\n", n_);
+    log_printf("# Nonbonded: small box, %sall-pairs kernel (%d atoms)\n", smallTiles_ ? "tiled " : "", n_);
     return;
   }
   nCells_ = ncell_.x * ncell_.y * ncell_.z;
@@ -2068,6 +2245,26 @@ static PairKernelPtr choose_pair_kernel(const NonbondedParams& P, int nTypes, bo
 
 void Nonbonded::compute(const float4* pos, float3* force, double* energy, bool withEnergy, cudaStream_t s, bool needsLists, bool bufferCleared) {
   if (small_) {
+    // Retain the original energy sum for non-periodic solutes, where cancellation in the
+    // total potential can amplify the roundoff from changing the per-atom sum order.
+    if (smallTiles_ && !(withEnergy && p_.allPairs)) {
+      const long long side = blocks_for(n_, kSmallTile);
+      const long long tiles = side * (side + 1) / 2;
+      const int warps = tiles < 128 ? 1 : 4;
+      const long long blocks = (tiles + warps - 1) / warps;
+      if (blocks > INT_MAX) fail("nonbonded: too many small pair tiles");
+      const bool shared = nTypes_ <= kMaxSharedTypes;
+      const size_t ljBytes = shared ? sizeof(float2) * nTypes_ * nTypes_ : 0;
+      const SmallPairArgs args{n_, nTypes_, tiles, p_.cutoff * p_.cutoff, box_, pos, charge_.data(),
+                               type_.data(), lj_.data(), exclStart_.data(), excl_.data()};
+      auto corrections = withEnergy ? small_corrections_kernel<true> : small_corrections_kernel<false>;
+      corrections<<<blocks_for(n_, 128), 128, 0, s>>>(n_, pos, box_, corrStart_.data(), corrRigid_.data(),
+                                                     corrAtom_.data(), corrParam_.data(), reinterpret_cast<float*>(force), energy);
+      auto k = withEnergy ? small_tile_kernel<true>(p_, shared) : small_tile_kernel<false>(p_, shared);
+      k<<<blocks, warps * kSmallTile, ljBytes, s>>>(args, reinterpret_cast<float*>(force), energy);
+      CUDA_CHECK_LAUNCH();
+      return;
+    }
     auto k = withEnergy ? small_pairs_kernel<true> : small_pairs_kernel<false>;
     k<<<blocks_for(n_, 128), 128, 0, s>>>(n_, pos, charge_.data(), type_.data(), lj_.data(), nTypes_, exclStart_.data(),
                                           excl_.data(), p_.cutoff * p_.cutoff, box_, corrStart_.data(), corrRigid_.data(),
