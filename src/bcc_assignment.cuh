@@ -2,12 +2,12 @@
 
 // Evaluate both shifted-coset adjoints from one brick load / one force store.
 // D: also gather the LJ-PME dispersion potential (gridD) for the coefficients coef, with the same weights.
-template<int BLOCK, bool PAIRED, int P=4, bool SI=false, bool CACHE=true, bool D=false>
-__global__ void __launch_bounds__(BLOCK, 512/BLOCK)
-bcc_gather_kernel(CellView cv, float3 gs, const float* __restrict__ grid,
-                  float factor, float3* __restrict__ force,int forceN,float3 margin,
-                  const float* __restrict__ gridD=nullptr,const float* __restrict__ coef=nullptr) {
-  constexpr int T=10,S=11,VOLUME=CACHE?T*T*S:1,N=32,RN=N*N*34;
+template<int BLOCK, bool PAIRED, int P, bool SI, bool CACHE, bool D, int T>
+__device__ __forceinline__
+void gather_bcc_tile(CellView cv, float3 gs, const float* __restrict__ grid,
+                     float factor, float3* __restrict__ force,int forceN,float3 margin,
+                     const float* __restrict__ gridD,const float* __restrict__ coef) {
+  constexpr int S=T|1,VOLUME=CACHE?T*T*S:1,N=32,RN=N*N*34;
   __shared__ int cstart[9],ccell[8],origin[2][3];
   __shared__ float tile[2][VOLUME];
   __shared__ float tileD[D?2:1][D?VOLUME:1];
@@ -35,14 +35,14 @@ bcc_gather_kernel(CellView cv, float3 gs, const float* __restrict__ grid,
   }
   __syncthreads();
   if constexpr(CACHE) {
-  for(int k=tid;k<2*T*T*T;k+=BLOCK){
-    const int c=k/(T*T*T), h=k%(T*T*T),x=h/(T*T),y=(h/T)%T,z=h%T;
-    const int ox=origin[c][0],oy=origin[c][1],oz=origin[c][2];
-    const int g=c*RN+(((ox+x)&31)*32+((oy+y)&31))*34+((oz+z)&31);
-    tile[c][(x*T+y)*S+z]=grid[g];
-    if constexpr(D) tileD[c][(x*T+y)*S+z]=gridD[g];
-  }
-  __syncthreads();
+    for(int k=tid;k<2*T*T*T;k+=BLOCK){
+      const int c=k/(T*T*T), h=k%(T*T*T),x=h/(T*T),y=(h/T)%T,z=h%T;
+      const int ox=origin[c][0],oy=origin[c][1],oz=origin[c][2];
+      const int g=c*RN+(((ox+x)&31)*32+((oy+y)&31))*34+((oz+z)&31);
+      tile[c][(x*T+y)*S+z]=grid[g];
+      if constexpr(D) tileD[c][(x*T+y)*S+z]=gridD[g];
+    }
+    __syncthreads();
   }
   constexpr int RANKS=PAIRED?BLOCK/2:BLOCK;
   const int cos=PAIRED?(tid&1):0;
@@ -104,4 +104,20 @@ bcc_gather_kernel(CellView cv, float3 gs, const float* __restrict__ grid,
       soa_store(force,forceN,atom,make_float3(out.x*gs.x,out.y*gs.y,out.z*gs.z));
     }
   }
+}
+
+template<int BLOCK, bool PAIRED, int P=4, bool SI=false, bool CACHE=true, bool D=false>
+__global__ void __launch_bounds__(BLOCK, 512/BLOCK)
+bcc_gather_kernel(CellView cv, float3 gs, const float* __restrict__ grid,
+                  float factor, float3* __restrict__ force,int forceN,float3 margin,
+                  const float* __restrict__ gridD=nullptr,const float* __restrict__ coef=nullptr) {
+  gather_bcc_tile<BLOCK,PAIRED,P,SI,CACHE,D,10>(cv,gs,grid,factor,force,forceN,margin,gridD,coef);
+}
+
+template<int T>
+__global__ void __launch_bounds__(256, 2)
+bcc_gather_disp(CellView cv, float3 gs, const float* __restrict__ grid,
+                float factor, float3* __restrict__ force,int forceN,float3 margin,
+                const float* __restrict__ gridD,const float* __restrict__ coef) {
+  gather_bcc_tile<256,true,4,true,true,true,T>(cv,gs,grid,factor,force,forceN,margin,gridD,coef);
 }

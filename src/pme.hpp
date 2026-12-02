@@ -44,10 +44,11 @@ class Pme {
   bool needs_grid_clear() const { return espP_ > 0; }
   void clear_grid(cudaStream_t s) { qarr_.zero(s); if (dispOn_) qarrD_.zero(s); }
   // LJ-PME dispersion in the same BCC pass (same weights; second grid, influence and force term). Only on the
-  // production exact-moment 32^3 BCC path (supports_dispersion()). c: per-atom geometric coefficients.
-  bool supports_dispersion() const;
+  // production exact-moment 32^3 BCC path. Returns 0 when the mesh is ineligible.
+  static constexpr int kMaxDispersionTile = 12;
+  int dispersion_tile(const CellView& cv, const Box& box) const;
   void enable_dispersion(const std::vector<float>& c, const std::vector<double>& plus, const std::vector<double>& minus,
-                         double constantEnergy);
+                         double constantEnergy, int tile);
   // dispersion constant energy (self, k = 0 and mean mesh self-energy terms), kcal/mol; reported with VDW
   double dispersion_constant_energy() const { return dispConstant_; }
   // Box change (barostat). The BCC design only allows isotropic scaling of its box, under which it is exact

@@ -11,6 +11,7 @@
 #include <algorithm>
 
 #include <cmath>
+#include <type_traits>
 
 #include "topology.hpp"
 
@@ -782,12 +783,15 @@ bool Pme::supports_guarded_spread(const CellView& cv, const Box& box) const {
   if (!bcc_ || !bccSI_ || espP_!=4 || bccSpread_!=3 || SPREAD_BRICK!=2 || !SPREAD_CONST_GRID ||
       K_[0]!=32 || K_[1]!=32 || K_[2]!=32) return false;
   float3 gs, margin;
-  return spread_geometry(cv, box, make_int3(32,32,32), espP_, gs, margin)==10;
+  const int tile=spread_geometry(cv, box, make_int3(32,32,32), espP_, gs, margin);
+  return dispOn_ ? tile<=kMaxDispersionTile : tile==10;
 }
 
-bool Pme::supports_dispersion() const {
-  return bcc_ && bccSI_ && espP_ == 4 && bccSpread_ == 3 && SPREAD_BRICK == 2 && SPREAD_CONST_GRID && bccFFT_ &&
-         K_[0] == 32 && K_[1] == 32 && K_[2] == 32;
+int Pme::dispersion_tile(const CellView& cv, const Box& box) const {
+  if (!bcc_ || !bccSI_ || espP_!=4 || bccSpread_!=3 || SPREAD_BRICK!=2 || !SPREAD_CONST_GRID || !bccFFT_ ||
+      K_[0]!=32 || K_[1]!=32 || K_[2]!=32 || std::getenv("ACEMD_NO_CACHED_GATHER")) return 0;
+  float3 gs, margin;
+  return spread_geometry(cv, box, make_int3(32,32,32), espP_, gs, margin);
 }
 
 __global__ void scale_copy_kernel(int n, float* dst, const float* __restrict__ src, float f) {
@@ -826,8 +830,8 @@ void Pme::set_box(const std::array<double, 3>& box, cudaStream_t s) {
 }
 
 void Pme::enable_dispersion(const std::vector<float>& c, const std::vector<double>& plus, const std::vector<double>& minus,
-                            double constantEnergy) {
-  if (!supports_dispersion()) fail("internal: dispersion needs the production 32^3 exact-moment BCC path");
+                            double constantEnergy, int tile) {
+  if (tile<=0 || tile>kMaxDispersionTile) fail("internal: dispersion tile is outside the cached BCC range");
   std::vector<float> p(plus.begin(), plus.end()), m(minus.begin(), minus.end());
   const std::vector<float4> blend = bcc_blend(p, m, 32);
   bccBlendD_.upload(blend);
@@ -845,6 +849,18 @@ void Pme::guarded_spread(const CellView& cv, const Box& box, cudaStream_t s, con
 
 void Pme::finish_spread(const CellView& cv, const Box& box, float3* force, cudaStream_t s) {
   finish(cv, box, force, true, nullptr, false, 1.0f, s);
+}
+
+// Clamp smaller bounds to the first compiled tile. The same geometry bound
+// covers both cosets and both reciprocal fields.
+template<class Launch>
+static void with_dispersion_tile(int tile, Launch launch) {
+  if (tile<=8) launch(std::integral_constant<int,8>{});
+  else if (tile==9) launch(std::integral_constant<int,9>{});
+  else if (tile==10) launch(std::integral_constant<int,10>{});
+  else if (tile==11) launch(std::integral_constant<int,11>{});
+  else if (tile==Pme::kMaxDispersionTile) launch(std::integral_constant<int,Pme::kMaxDispersionTile>{});
+  else fail("internal: dispersion tile changed after setup");
 }
 
 void Pme::spread(const CellView& cv, const Box& box, cudaStream_t s, bool gridCleared, const int* rebuild, bool onRebuild) {
@@ -865,13 +881,16 @@ void Pme::spread(const CellView& cv, const Box& box, cudaStream_t s, bool gridCl
         if(!grid32) fail("exact-moment BCC requires a 32-cubed lattice");
 #define BCC_SCATTER(P,T,MODE,GRID) esp_spread_kernel<P,T,32,MODE,true><<<GRID,SPREAD_BLOCK,smem,s>>>(cv,BR,gs,K,espTile_,dim3_,margin,q)
 #define BCC_SCATTER_SELECT(P,T) do { if(bccSpread_==1) BCC_SCATTER(P,T,1,dim3(nBlocks,2)); else BCC_SCATTER(P,T,2,2*nBlocks); } while(0)
-        if (espP_==4 && espTile_==10 && SPREAD_BRICK==2 && bccSpread_==3) {
-          if (dispOn_) {
-            float* qd=qarrD_.data();const float* cd=coefD_.data();
-            if (!rebuild) bcc_spread_si4<0,true><<<2*nBlocks,128,0,s>>>(cv,gs,margin,q,nullptr,qd,cd);
-            else if (onRebuild) bcc_spread_si4<1,true><<<2*nBlocks,128,0,s>>>(cv,gs,margin,q,rebuild,qd,cd);
-            else bcc_spread_si4<-1,true><<<2*nBlocks,128,0,s>>>(cv,gs,margin,q,rebuild,qd,cd);
-          } else if (!rebuild) bcc_spread_si4<><<<2*nBlocks,128,0,s>>>(cv,gs,margin,q);
+        if (dispOn_) {
+          float* qd=qarrD_.data();const float* cd=coefD_.data();
+          with_dispersion_tile(espTile_, [&](auto t) {
+            constexpr int T=decltype(t)::value;
+            if (!rebuild) bcc_spread_disp<T,0><<<2*nBlocks,128,0,s>>>(cv,gs,margin,q,nullptr,qd,cd);
+            else if (onRebuild) bcc_spread_disp<T,1><<<2*nBlocks,128,0,s>>>(cv,gs,margin,q,rebuild,qd,cd);
+            else bcc_spread_disp<T,-1><<<2*nBlocks,128,0,s>>>(cv,gs,margin,q,rebuild,qd,cd);
+          });
+        } else if (espP_==4 && espTile_==10 && SPREAD_BRICK==2 && bccSpread_==3) {
+          if (!rebuild) bcc_spread_si4<><<<2*nBlocks,128,0,s>>>(cv,gs,margin,q);
           else if (onRebuild) bcc_spread_si4<1><<<2*nBlocks,128,0,s>>>(cv,gs,margin,q,rebuild);
           else bcc_spread_si4<-1><<<2*nBlocks,128,0,s>>>(cv,gs,margin,q,rebuild);
         } else if (espP_==3) {if(espTile_==9) BCC_SCATTER_SELECT(3,9);else BCC_SCATTER_SELECT(3,0);}
@@ -991,6 +1010,16 @@ void Pme::finish(const CellView& cv, const Box& box, float3* force, bool withFor
       float* q=qarr_.data();const int n=K.x*K.y*dim3_;const float scal=0.5f*forceScale;
       if(bccSI_) {
         if(K.x!=32 || K.y!=32 || K.z!=32 || SPREAD_BRICK!=2) fail("exact-moment BCC requires the 32-cubed two-cell gather");
+        if (dispOn_) {
+          // Both reciprocal fields must be gathered. The rectangular plans below read only charge.
+          const float* qd=qarrD_.data();const float* cd=coefD_.data();
+          with_dispersion_tile(espTile_, [&](auto t) {
+            constexpr int T=decltype(t)::value;
+            bcc_gather_disp<T><<<b,256,0,s>>>(cv,gs,q,scal,force,n_,margin,qd,cd);
+          });
+          CUDA_CHECK_LAUNCH();
+          return;
+        }
         if(espP_==4 && espTile_<=10 && bccGatherProbe_) {
           cudaStreamCaptureStatus status;
           CUDA_CHECK(cudaStreamIsCapturing(s,&status));
@@ -1009,10 +1038,7 @@ void Pme::finish(const CellView& cv, const Box& box, float3* force, bool withFor
 #define SI_GATHER(P,BLOCK,PAIR) bcc_gather_kernel<BLOCK,PAIR,P,true><<<b,BLOCK,0,s>>>(cv,gs,q,scal,force,n_,margin)
 #define SI_GATHER_UNCACHED(P) bcc_gather_kernel<256,true,P,true,false><<<b,256,0,s>>>(cv,gs,q,scal,force,n_,margin)
 #define SI_GATHER_PICK(P) do { if(espTile_>10 || std::getenv("ACEMD_NO_CACHED_GATHER")) SI_GATHER_UNCACHED(P); else if(bccGather_==1) SI_GATHER(P,128,true); else if(bccGather_==2) SI_GATHER(P,128,false); else if(bccGather_==4) SI_GATHER(P,64,false); else if(bccGather_==5) SI_GATHER(P,256,false); else SI_GATHER(P,256,true); } while(0)
-        if (dispOn_) {
-          if (espTile_>10 || std::getenv("ACEMD_NO_CACHED_GATHER")) fail("LJ-PME BCC dispersion needs the cached gather");
-          bcc_gather_kernel<256,true,4,true,true,true><<<b,256,0,s>>>(cv,gs,q,scal,force,n_,margin,qarrD_.data(),coefD_.data());
-        } else if(espP_==3) SI_GATHER_PICK(3);else SI_GATHER_PICK(4);
+        if(espP_==3) SI_GATHER_PICK(3);else SI_GATHER_PICK(4);
 #undef SI_GATHER_PICK
 #undef SI_GATHER_UNCACHED
 #undef SI_GATHER
