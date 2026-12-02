@@ -851,6 +851,7 @@ struct KernelParams {
   float ljpmeIc6, ljpmeIc12, ljpmeCut;  // 1/rc^6, 1/rc^12, (1 - g(beta rc))/rc^6: OpenMM's per-pair potential shift
   float c6type[32];
   const float* c6atom;
+  float swForceOffset;
 };
 __constant__ KernelParams cK;
 
@@ -946,7 +947,16 @@ __device__ __forceinline__ void interact(JEntry& j, unsigned int urBit, float3 p
     const float ir = rsqrtf(r2), ir2 = ir * ir, ir6 = ir2 * ir2 * ir2;
     float eLJ = 0.f, dwLJ = 0.f;
     constexpr bool mayReportRamp = E && ESP && SWITCH && ShortCoulomb && !Ext;
-    if constexpr (SWITCH && Ext) {  // OpenMM switch in r
+    if constexpr (!E && SWITCH && Ext) {
+      // Pull (1-x)^2 out of both terms. In the switch interval
+      // r*swInvW = x + swR*swInvW; below it x^2 is zero.
+      const float x = fmaxf(fmaf(r2, ir, -cK.swR), 0.f) * cK.swInvW;
+      const float y = 1.f - x;
+      const float p = y * fmaf(x, fmaf(6.f, x, 3.f), 1.f);
+      const float h = (x * x) * fmaf(2.5f, x, cK.swForceOffset);
+      const float lj = fmaf(-ab.x, ir6, ab.y);
+      dwLJ = ((ir2 * ir6) * (y * y)) * fmaf(h, lj + ab.y, p * lj);
+    } else if constexpr (SWITCH && Ext) {  // OpenMM switch in r
       const float L = ir6 * (ab.y - ab.x * ir6);                       // 6B r^-6 - 12A r^-12
       const float elj = ir6 * (ab.x * (1.f / 12.f) * ir6 - ab.y * (1.f / 6.f));
       const float x = fmaxf(fmaf(r2, ir, -cK.swR), 0.f) * cK.swInvW;
@@ -1413,6 +1423,7 @@ void Nonbonded::set_kernel_params(cudaStream_t stream) {
   k.swPoly = p_.switching && p_.openmmSwitch ? 1 : 0;
   k.swR = p_.switchdist;
   k.swInvW = p_.switching ? (float)(1.0 / (p_.cutoff - p_.switchdist)) : 0.f;
+  k.swForceOffset = 2.5f * k.swR * k.swInvW;
   if (k.swPoly && p_.sharedRamp) fail("internal: the shared LJ ramp is not available with the OpenMM switch");
   if (p_.ljpmeBeta > 0.f) {
     if (nTypes_ > 32) fail("LJ-PME supports at most 32 LJ types");
