@@ -1,3 +1,5 @@
+#include <limits>
+#include <type_traits>
 #define SPREAD_BRICK 2
 #define SPREAD_BLOCK 256
 #define SPREAD_CHUNK 256
@@ -481,6 +483,7 @@ __global__ void __launch_bounds__(BLOCK, 512/BLOCK) esp_force_brick_kernel(CellV
   }
 }
 #include "bcc_assignment.cuh"
+#include "bcc_ljpme_adaptive.cuh"
 #include "bcc_gather_box.cuh"
 #include "bcc_gather_box_probe.cuh"
 
@@ -779,6 +782,145 @@ static int spread_geometry(const CellView& cv, const Box& box, int3 K, int P,
                     (int)std::ceil((double)BR*K.z/cv.nc.z+2.0*margin.z)});
 }
 
+static LjPmeBrick lj_brick(int3 cells, int3 nc, float3 margin) {
+  const auto edge = [](int width, int n, float m) { return 4 + int(std::ceil(width * 32.0 / n + 2.0 * m)); };
+  const int3 tile = make_int3(edge(cells.x, nc.x, margin.x), edge(cells.y, nc.y, margin.y),
+                            edge(cells.z, nc.z, margin.z));
+  if (std::max({tile.x, tile.y, tile.z}) > 32) return {};
+  const int pitch = tile.z | 1;
+  return {cells, tile, tile.x * tile.y * pitch, pitch,
+          (65536 + tile.y - 1) / tile.y, (65536 + pitch - 1) / pitch};
+}
+
+static LjPmeLaunch lj_plan(const void* kernel, LjPmeBrick b, int3 nc, int threads, int planes, int cosets) {
+  return {b, dim3(cosets * blocks_for(nc.x, b.cells.x), blocks_for(nc.y, b.cells.y), blocks_for(nc.z, b.cells.z)),
+          threads, size_t(planes) * b.points * sizeof(int), kernel};
+}
+
+static int lj_blocks(const LjPmeLaunch& p) { return p.grid.x * p.grid.y * p.grid.z; }
+
+static int lj_residency(const LjPmeLaunch& p, const cudaDeviceProp& device) {
+  cudaFuncAttributes attributes{};
+  CUDA_CHECK(cudaFuncGetAttributes(&attributes, p.kernel));
+  if (p.shared + attributes.sharedSizeBytes > device.sharedMemPerBlock) return 0;
+  int active;
+  CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&active, p.kernel, p.threads, p.shared));
+  return active;
+}
+
+// Bound the exact-moment basis over the whole stencil phase. A sample is
+// at most half an interval away. The derivative bounds include all four
+// weights. The additional allowance bounds rounding of the FP32 basis.
+static int lj_safe_atoms(const std::vector<double>& charges, const std::vector<float>& coefficients,
+                         const std::vector<float>& w) {
+  if (w.size() != 5) return 0;
+  const double v = w[0], a = .125f - .75f * w[0], b = .25f * w[0] - .125f;
+  const double ga = std::abs(w[1]) + std::abs(w[3]), et = std::abs(w[2]) + std::abs(w[4]);
+  const double srDerivative = 8 * ga + 4 * std::abs(w[3]) + .5;
+  const double tpBound = et + std::abs(a) + std::abs(b);
+  const double trDerivative = 2 * tpBound + 8 * et + 4 * (std::abs(w[4]) + std::abs(b));
+  const double derivative = 1 + 1.5 * (srDerivative + trDerivative);
+  double maximum = 0;
+  constexpr int intervals = 1024;
+  for (int i = 0; i <= intervals; ++i) {
+    const double t = double(i) / intervals, x = 2 * t - 1, r = x * x, h = (1 - r) * (1 - r);
+    const double sr = h * (w[1] + r * w[3]) + .5 * (t * (t - 1) + v);
+    const double tr = x * (h * (w[2] + r * w[4]) + b * r + a);
+    const double am = .5 * (sr + tr), dp = .5 * (sr - tr);
+    maximum = std::max({maximum, std::abs(am), std::abs(dp), std::abs(1-t-2*am+dp), std::abs(t+am-2*dp)});
+  }
+  constexpr double roundoff = 1024 * std::numeric_limits<float>::epsilon();
+  maximum += derivative * (.5 / intervals + roundoff) + roundoff * (1 + ga + tpBound + std::abs(v));
+  double largest = 0;
+  const double scale = std::sqrt(kCoulomb);
+  for (double q : charges) largest = std::max(largest, std::abs(double(float(q * scale))));
+  for (float d : coefficients) largest = std::max(largest, std::abs(double(d)));
+  const double one = std::ceil(1.001 * largest * kGridFix * maximum * maximum * maximum + 1);
+  const double limit = std::numeric_limits<int>::max();
+  if (!std::isfinite(one) || one > limit || largest * kGridFix > std::numeric_limits<float>::max()) return 0;
+  return int(limit / one);
+}
+
+void Pme::prepare_ljpme_adaptive(const CellView& cv, const Box& box, const std::vector<double>& charges,
+                                 const std::vector<float>& coefficients, const std::vector<float>& window) {
+  int device;
+  cudaDeviceProp properties{};
+  CUDA_CHECK(cudaGetDevice(&device));
+  CUDA_CHECK(cudaGetDeviceProperties(&properties, device));
+  const int sms = properties.multiProcessorCount;
+  float3 gs, margin;
+  const int fixed = spread_geometry(cv, box, make_int3(32,32,32), 4, gs, margin);
+  const int fixedBlocks = blocks_for(cv.nc.x, 2) * blocks_for(cv.nc.y, 2) * blocks_for(cv.nc.z, 2);
+  const int fixedWork = fixedBlocks * fixed * fixed * fixed;
+  const auto tileVolume = [](const LjPmeBrick& b) { return b.tile.x * b.tile.y * b.tile.z; };
+
+  ljSafeAtoms_ = lj_safe_atoms(charges, coefficients, window);
+  if (ljSafeAtoms_) {
+    const void* kernel = reinterpret_cast<const void*>(bcc_spread_ljpme_adaptive);
+    constexpr int maxPoints = 4096, planes = 2, gridCosets = 2;
+    int best = fixedWork, resident = 0;
+    for (int x = 2; x <= 4; ++x) for (int y = 2; y <= 4; ++y) for (int z = 2; z <= 4; ++z) {
+      const auto brick = lj_brick(make_int3(x,y,z), cv.nc, margin);
+      if (!brick.points || brick.points > maxPoints) continue;
+      const auto plan = lj_plan(kernel, brick, cv.nc, kLjpmeSpreadThreads, planes, gridCosets);
+      if (lj_blocks(plan) < sms) continue;
+      const int work = (lj_blocks(plan) / gridCosets) * tileVolume(brick);
+      if (work >= fixedWork || work > best) continue;
+      const int active = lj_residency(plan, properties);
+      if (!active || (work == best && active <= resident)) continue;
+      best = work;
+      resident = active;
+      ljSpread_ = plan;
+    }
+    if (ljSpread_.kernel) {
+      ljFixed_.resize(4 * kLjpmeCosetSize);
+      const auto b = ljSpread_.brick;
+      log_printf("# LJ-PME adaptive spread: brick %d x %d x %d, tile %d x %d x %d, %d blocks, %d threads, "
+                 "%zu B dynamic shared, %d resident blocks per SM, %d safe atoms\n",
+                 b.cells.x, b.cells.y, b.cells.z, b.tile.x, b.tile.y, b.tile.z, lj_blocks(ljSpread_),
+                 ljSpread_.threads, ljSpread_.shared, resident, ljSafeAtoms_);
+    }
+  }
+  constexpr int threads = kLjpmeGatherThreads;
+  const void* kernel = reinterpret_cast<const void*>(bcc_gather_ljpme_rows);
+  const double population = double(n_) / (cv.nc.x * cv.nc.y * cv.nc.z);
+  double best = std::numeric_limits<double>::infinity();
+  LjPmeLaunch choice;
+  int resident = 0;
+  for (int x = 1; x <= 3; ++x) for (int y = 1; y <= 3; ++y) for (int z = 1; z <= 3; ++z) {
+    const auto brick = lj_brick(make_int3(x,y,z), cv.nc, margin);
+    if (!brick.points || brick.tile.z > 16) continue;
+    const auto plan = lj_plan(kernel, brick, cv.nc, threads, 4, 1);
+    const int blocks = lj_blocks(plan);
+    if (blocks < sms) continue;
+    const int active = lj_residency(plan, properties);
+    if (!active) continue;
+    const int busiest = blocks_for(blocks, sms);
+    const int parallel = std::min(busiest, active);
+    const double atoms = population * x * y * z;
+    const int waves = blocks_for(busiest, active);
+    const double load = 4.0 * tileVolume(brick) * busiest / std::min(16, (threads / 32) * parallel);
+    const double adjoint = atoms * busiest / std::min(256, 32 * parallel);
+    const double cost = load + 50 * adjoint + 8 * waves * std::ceil(atoms / threads);
+    if (cost >= best) continue;
+    best = cost;
+    resident = active;
+    choice = plan;
+  }
+  // Use the rectangular row layout only if it reduces launches and total tile traffic.
+  if (choice.kernel && lj_blocks(choice) < fixedBlocks && lj_blocks(choice) * tileVolume(choice.brick) < fixedWork) {
+    ljGather_ = choice;
+    const auto b = choice.brick;
+    log_printf("# LJ-PME row gather: brick %d x %d x %d, tile %d x %d x %d, %d blocks, "
+               "%zu B dynamic shared, %d resident blocks per SM\n",
+               b.cells.x, b.cells.y, b.cells.z, b.tile.x, b.tile.y, b.tile.z, lj_blocks(choice), choice.shared, resident);
+  }
+}
+
+static void launch_ljpme(const LjPmeLaunch& p, cudaStream_t stream, void** args) {
+  CUDA_CHECK(cudaLaunchKernel(p.kernel, p.grid, dim3(p.threads), args, p.shared, stream));
+}
+
 bool Pme::supports_guarded_spread(const CellView& cv, const Box& box) const {
   if (!bcc_ || !bccSI_ || espP_!=4 || bccSpread_!=3 || SPREAD_BRICK!=2 || !SPREAD_CONST_GRID ||
       K_[0]!=32 || K_[1]!=32 || K_[2]!=32) return false;
@@ -881,7 +1023,16 @@ void Pme::spread(const CellView& cv, const Box& box, cudaStream_t s, bool gridCl
         if(!grid32) fail("exact-moment BCC requires a 32-cubed lattice");
 #define BCC_SCATTER(P,T,MODE,GRID) esp_spread_kernel<P,T,32,MODE,true><<<GRID,SPREAD_BLOCK,smem,s>>>(cv,BR,gs,K,espTile_,dim3_,margin,q)
 #define BCC_SCATTER_SELECT(P,T) do { if(bccSpread_==1) BCC_SCATTER(P,T,1,dim3(nBlocks,2)); else BCC_SCATTER(P,T,2,2*nBlocks); } while(0)
-        if (dispOn_) {
+        if (dispOn_ && ljSpread_.kernel) {
+          auto cells = cv;
+          auto brick = ljSpread_.brick;
+          int safe = ljSafeAtoms_, rebuildValue = onRebuild;
+          const float* coefficients = coefD_.data();
+          auto* fixed = ljFixed_.data();
+          auto* disp = fixed + 2 * kLjpmeCosetSize;
+          void* args[] = {&cells, &gs, &margin, &brick, &safe, &rebuild, &rebuildValue, &fixed, &disp, &coefficients};
+          launch_ljpme(ljSpread_, s, args);
+        } else if (dispOn_) {
           float* qd=qarrD_.data();const float* cd=coefD_.data();
           with_dispersion_tile(espTile_, [&](auto t) {
             constexpr int T=decltype(t)::value;
@@ -950,6 +1101,11 @@ void Pme::spread(const CellView& cv, const Box& box, cudaStream_t s, bool gridCl
 void Pme::finish(const CellView& cv, const Box& box, float3* force, bool withForce, double* energy, bool withEnergy, float forceScale,
                  cudaStream_t s) {
   int3 K = make_int3(K_[0], K_[1], K_[2]);
+  if (ljFixed_.size()) {
+    constexpr int threads = 256;
+    ljpme_fixed_to_float<<<blocks_for(2 * kLjpmeCosetSize, threads), threads, 0, s>>>(
+        ljFixed_.data(), qarr_.data(), qarrD_.data());
+  }
   const bool bccfast=withForce && !withEnergy && bccFFT_;
   if(bccfast) {
 #define BCC_FFT(BS,B,SHFL) bccmesh::convolve<BS,B,SHFL>(qarr_.data(),dim3_,packedScratch_.data(),bccPackedGreen_.data(),packedRoots_.data(),s)
@@ -1000,19 +1156,27 @@ void Pme::finish(const CellView& cv, const Box& box, float3* force, bool withFor
   if (withForce && espP_) {
     if (!bccfast) CUFFT_CHECK(cufftExecC2R(bwd_, reinterpret_cast<cufftComplex*>(qarr_.data()), qarr_.data()));
     if (dispOn_ && !bccfast) CUFFT_CHECK(cufftExecC2R(bwd_, reinterpret_cast<cufftComplex*>(qarrD_.data()), qarrD_.data()));
-    const float3 gs = make_float3(K.x * box.invL.x, K.y * box.invL.y, K.z * box.invL.z);
+    float3 gs = make_float3(K.x * box.invL.x, K.y * box.invL.y, K.z * box.invL.z);
     const int b=((cv.nc.x+1)/2)*((cv.nc.y+1)/2)*((cv.nc.z+1)/2);
     constexpr int BLOCK=FORCE_BLOCK;
     if (bcc_) {
-      const float3 margin=make_float3(cv.maxDisplacement*gs.x+8*1.192092896e-7f*K.x,
+      float3 margin=make_float3(cv.maxDisplacement*gs.x+8*1.192092896e-7f*K.x,
                                       cv.maxDisplacement*gs.y+8*1.192092896e-7f*K.y,
                                       cv.maxDisplacement*gs.z+8*1.192092896e-7f*K.z);
       float* q=qarr_.data();const int n=K.x*K.y*dim3_;const float scal=0.5f*forceScale;
       if(bccSI_) {
         if(K.x!=32 || K.y!=32 || K.z!=32 || SPREAD_BRICK!=2) fail("exact-moment BCC requires the 32-cubed two-cell gather");
         if (dispOn_) {
-          // Both reciprocal fields must be gathered. The rectangular plans below read only charge.
           const float* qd=qarrD_.data();const float* cd=coefD_.data();
+          if (ljGather_.kernel) {
+            auto cells = cv;
+            auto brick = ljGather_.brick;
+            auto scale = scal;
+            auto stride = n_;
+            void* args[] = {&cells, &gs, &margin, &brick, &q, &qd, &cd, &scale, &force, &stride};
+            launch_ljpme(ljGather_, s, args);
+            return;
+          }
           with_dispersion_tile(espTile_, [&](auto t) {
             constexpr int T=decltype(t)::value;
             bcc_gather_disp<T><<<b,256,0,s>>>(cv,gs,q,scal,force,n_,margin,qd,cd);

@@ -847,6 +847,8 @@ Simulation::Simulation(const EngineInput& in) : cfg_(in.cfg) {
       double s1 = 0, s2 = 0;
       for (float v : c) { s1 += v; s2 += (double)v * v; }
       pme_->enable_dispersion(c, d.plus, d.minus, d.selfPerC2 * s2 + d.zeroMode * s1 * s1, tile);
+      if (!cfg_.deterministic)
+        pme_->prepare_ljpme_adaptive(nonbonded_->cells(), box_, top_.charge, c, esp_.bccSI);
       log_printf("# LJ-PME dispersion on the Coulomb BCC mesh (combined pass), designed in %.2f s\n",
                   std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     } else {

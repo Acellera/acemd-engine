@@ -9,6 +9,19 @@
 
 namespace acemd {
 
+struct LjPmeBrick {
+  int3 cells, tile;
+  int points, pitch, reciprocalY, reciprocalZ;
+};
+
+struct LjPmeLaunch {
+  LjPmeBrick brick{};
+  dim3 grid{};
+  int threads = 0;
+  size_t shared = 0;
+  const void* kernel = nullptr;
+};
+
 // Ewald coefficient such that erfc(alpha * rc) / rc == tolerance (as ACEMD 2 / NAMD).
 double ewald_coefficient(double cutoff, double tolerance);
 // Smallest even 2,3,5,7-smooth size >= ceil(length / spacing).
@@ -42,13 +55,18 @@ class Pme {
   void guarded_spread(const CellView& cv, const Box& box, cudaStream_t s, const int* rebuild, bool onRebuild);
   void finish_spread(const CellView& cv, const Box& box, float3* force, cudaStream_t s);
   bool needs_grid_clear() const { return espP_ > 0; }
-  void clear_grid(cudaStream_t s) { qarr_.zero(s); if (dispOn_) qarrD_.zero(s); }
+  void clear_grid(cudaStream_t s) {
+    if (ljFixed_.size()) ljFixed_.zero(s);
+    else { qarr_.zero(s); if (dispOn_) qarrD_.zero(s); }
+  }
   // LJ-PME dispersion in the same BCC pass (same weights; second grid, influence and force term). Only on the
   // production exact-moment 32^3 BCC path. Returns 0 when the mesh is ineligible.
   static constexpr int kMaxDispersionTile = 12;
   int dispersion_tile(const CellView& cv, const Box& box) const;
   void enable_dispersion(const std::vector<float>& c, const std::vector<double>& plus, const std::vector<double>& minus,
                          double constantEnergy, int tile);
+  void prepare_ljpme_adaptive(const CellView& cv, const Box& box, const std::vector<double>& charges,
+                             const std::vector<float>& coefficients, const std::vector<float>& window);
   // dispersion constant energy (self, k = 0 and mean mesh self-energy terms), kcal/mol; reported with VDW
   double dispersion_constant_energy() const { return dispConstant_; }
   // Box change (barostat). The BCC design only allows isotropic scaling of its box, under which it is exact
@@ -92,6 +110,9 @@ class Pme {
   DeviceBuffer<int> overflowLen_;
   bool dispOn_ = false;
   double dispConstant_ = 0;
+  LjPmeLaunch ljSpread_, ljGather_;
+  int ljSafeAtoms_ = 0;
+  DeviceBuffer<unsigned long long> ljFixed_;
   DeviceBuffer<float> qarrD_, coefD_;
   DeviceBuffer<float4> bccBlendD_;
   DeviceBuffer<float2> bccPackedGreenD_;
