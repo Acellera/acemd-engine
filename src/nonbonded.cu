@@ -24,6 +24,11 @@ constexpr int kTower = Nonbonded::kTower;
 constexpr int kHome = Nonbonded::kHomeSlot;
 constexpr int kIsets = Nonbonded::kIsets;
 constexpr int kPairs = Nonbonded::kPairsPerIset;
+// A wide cell type stores its role in the bottom two bits. Repeating the
+// three role tests over the 32-bit mask lets the existing sort/list kernels
+// read these records without changing their indexing or pair-list layout.
+constexpr int kWideRoleBits = 2, kWideLJRole = 1, kWideOxygenRole = 2;
+constexpr unsigned kWideActiveRows = 0x66666666u, kWideOxygenRows = 0x44444444u;
 constexpr int kMaxSharedTypes = 32;  // packed J type and dynamic shared LJ table
 static_assert(kCap == 64 && kStage <= 512 && kStage % 4 == 0);
 static_assert(0 < kHome && kHome < kTower && kTower <= 16 && kStencil == 17);
@@ -917,7 +922,7 @@ __device__ __forceinline__ float near_coulomb_coefficient(float r2,float ir,floa
 // set_kernel_params checks both); without SWITCH, Ext is LJ-PME alone.
 // CoulombOnly: rows certified LJ-free (no table access); Triangle: lower-triangle LJ table; Square: composed near split.
 template <bool E, bool ESP, bool SWITCH, bool ShortCoulomb, bool SharedRamp, bool Ext, bool CoulombOnly = false,
-          bool Triangle = false, bool Square = false>
+          bool Triangle = false, bool Square = false, bool Wide = false>
 __device__ __forceinline__ void interact(JEntry& j, unsigned int urBit, float3 posI, float qI, int typeI,
                                          const float2* __restrict__ lj, int nTypes, float rc2, float3& fI,
                                          float& eVdw, float& eElec) {
@@ -942,7 +947,7 @@ __device__ __forceinline__ void interact(JEntry& j, unsigned int urBit, float3 p
     } else {
       k=typeI*nTypes+j.type;
     }
-    const float2 ab=lj[k];  // 12A, 6B
+    const float2 ab=Wide && !Triangle ? __ldg(lj+k) : lj[k];  // 12A, 6B
     const float ir = rsqrtf(r2), ir2 = ir * ir, ir6 = ir2 * ir2 * ir2;
     float eLJ = 0.f, dwLJ = 0.f;
     constexpr bool mayReportRamp = E && ESP && SWITCH && ShortCoulomb && !Ext;
@@ -1138,7 +1143,7 @@ __global__ void small_pairs_kernel(int n, const float4* __restrict__ pos, const 
 }
 
 template <bool E, bool ESP, bool SWITCH, bool LJS, bool Fused = false, bool ShortCoulomb = false, bool Tensor=false, bool SharedRamp=false, bool Ext=true,
-          bool Role3=false, bool QRows=false, bool Triangle=false, bool Square=false>
+          bool Role3=false, bool QRows=false, bool Triangle=false, bool Square=false, bool Wide=false>
 __global__ void __launch_bounds__(32 * kPairWarps, 8)
     pair_kernel(int nCells, const int* __restrict__ cellOrder, const int* __restrict__ count, const int* __restrict__ cellType,
                 const float4* __restrict__ cellPos, const int* __restrict__ stencilCell,
@@ -1176,7 +1181,7 @@ __global__ void __launch_bounds__(32 * kPairWarps, 8)
       uint4* mat=nullptr;
       if constexpr (Tensor) { ip=ss.tb.p.ipos[warp]; mat=ss.tb.t.mat[warp]; }
       build_cell_pairs<ShortCoulomb,Tensor,Role3>(sh, home, warp, lane, ip, cellAtom, build.cellSlot, cellType, build.anchor,
-                       LJS, build.exclStart, build.excl,
+                       LJS && !Wide, build.exclStart, build.excl,
                        build.listR2, bpairs, pairsSize, build.status, build.columnFilter, build.homeColumn,
                        build.ljRows,build.homeCenter,mat,build.role3);
       __syncthreads();  // lists are produced and consumed exclusively by our own CTA
@@ -1241,15 +1246,19 @@ __global__ void __launch_bounds__(32 * kPairWarps, 8)
     // lane offset, so at step ur they pair with the same rotated i atom and share the shuffles.
     auto processRow = [&](auto tag) {
       constexpr bool CoulombOnly=decltype(tag)::value;
+      if constexpr (Wide) typeI >>= kWideRoleBits;
       auto process = [&](auto width, int p) {
         constexpr int batch = decltype(width)::value;
         JEntry j[batch];
 #pragma unroll
-        for (int m = 0; m < batch; ++m) j[m] = load_j<LJS,CoulombOnly>(list, p + 32 * m + lane, psize, sh, cellPos, cellType);
+        for (int m = 0; m < batch; ++m) {
+          j[m] = load_j<LJS && !Wide,CoulombOnly>(list, p + 32 * m + lane, psize, sh, cellPos, cellType);
+          if constexpr (Wide && !CoulombOnly) j[m].type >>= kWideRoleBits;
+        }
         for (unsigned int urBit = 1u << 24; urBit; urBit <<= 1) {
 #pragma unroll
           for (int m = 0; m < batch; ++m)
-            interact<E, ESP, SWITCH, ShortCoulomb, SharedRamp,Ext,CoulombOnly,Triangle,Square>(j[m], urBit, posI, qI, typeI, lj, nTypes, rc2, fI, eVdw, eElec);
+            interact<E, ESP, SWITCH, ShortCoulomb, SharedRamp,Ext,CoulombOnly,Triangle,Square,Wide>(j[m], urBit, posI, qI, typeI, lj, nTypes, rc2, fI, eVdw, eElec);
           // rotate the i-set down by one lane within its kW-lane segment (ACEMD nonbonded_nt_pair)
           int src = (lane & ~(kW - 1)) | ((lane + 1) & (kW - 1));
           qI = __shfl_sync(0xffffffffu, qI, src);
@@ -1277,7 +1286,8 @@ __global__ void __launch_bounds__(32 * kPairWarps, 8)
         if (kShortTail && psize - p <= 16) {
           static_assert(kW == 8);
           const int idx = p + (lane >> 1);
-          JEntry j = load_j<LJS,CoulombOnly>(list,idx,psize,sh,cellPos,cellType);
+          JEntry j = load_j<LJS && !Wide,CoulombOnly>(list,idx,psize,sh,cellPos,cellType);
+          if constexpr (Wide && !CoulombOnly) j.type >>= kWideRoleBits;
           // Recover the lane's starting bit for the new rotation. The list
           // builder packed bit r for I=(idx+r)%8, but this lane first visits
           // I=lane%8. Later rounds visit I=(lane+2*r)%8.
@@ -1286,7 +1296,7 @@ __global__ void __launch_bounds__(32 * kPairWarps, 8)
           j.pp = (j.pp & 0xFFFFFFu) | (((mask >> rot) | (mask << (kW-rot))) << 24);
           const int src = (lane & ~(kW-1)) | ((lane+2) & (kW-1));
           for (int r=0;r<kW;r+=2) {
-            interact<E,ESP,SWITCH,ShortCoulomb,SharedRamp,Ext,CoulombOnly,Triangle,Square>(j,1u<<(24+r),posI,qI,typeI,lj,nTypes,rc2,fI,eVdw,eElec);
+            interact<E,ESP,SWITCH,ShortCoulomb,SharedRamp,Ext,CoulombOnly,Triangle,Square,Wide>(j,1u<<(24+r),posI,qI,typeI,lj,nTypes,rc2,fI,eVdw,eElec);
             qI = __shfl_sync(0xffffffffu,qI,src);
             if constexpr (!CoulombOnly) typeI = __shfl_sync(0xffffffffu,typeI,src);
             posI.x = __shfl_sync(0xffffffffu,posI.x,src);
@@ -1308,7 +1318,7 @@ __global__ void __launch_bounds__(32 * kPairWarps, 8)
       }
     };
     if constexpr (QRows) {
-      static_assert(!E && ESP && ShortCoulomb && LJS);
+      static_assert(!E && ESP && ShortCoulomb && (LJS || Wide));
       const bool hasLJ=__any_sync(0xffffffffu,ii<towerSize && lj_active(build.ljRows,typeI));
       if (!hasLJ) processRow(std::true_type{});
       else processRow(std::false_type{});
@@ -1577,6 +1587,9 @@ Nonbonded::Nonbonded(const Topology& top, const NonbondedParams& p, const Box& b
   lj_.upload(lj);
   electroCut_ = p.esp ? (float)p.esp->rc : p.cutoff;
   shortCoulomb_ = electroCut_ < p.cutoff;
+  wide_ = p.wideTypes && p.esp && p.esp->bcc && p.switching &&
+          nTypes_ > kMaxSharedTypes && nTypes_ <= kMaxWideLJTypes;
+  unsigned long long wideRows = ~0ull;
   if (p_.sharedRamp && !(p_.esp && p_.switching && shortCoulomb_ && nTypes_<=kMaxSharedTypes))
     fail("internal: shared LJ ramp needs the short-Coulomb shared-LJ path");
   if (shortCoulomb_ && nTypes_ <= kMaxSharedTypes) {
@@ -1586,7 +1599,15 @@ Nonbonded::Nonbonded(const Topology& top, const NonbondedParams& p, const Box& b
         if (lj[i*nTypes_+j].x != 0.f || lj[i*nTypes_+j].y != 0.f ||
             lj[j*nTypes_+i].x != 0.f || lj[j*nTypes_+i].y != 0.f) ljRows_ |= 1u << i;
   }
-  if (shortCoulomb_) log_printf("# Separate electrostatics %.4f A and LJ %.4f A cutoffs; active LJ rows %08x\n",
+  if (wide_ && shortCoulomb_) {
+    wideRows = 0;
+    for (int i = 0; i < nTypes_; ++i)
+      for (int j = 0; j < nTypes_; ++j)
+        if (lj[i*nTypes_+j].x != 0.f || lj[i*nTypes_+j].y != 0.f ||
+            lj[j*nTypes_+i].x != 0.f || lj[j*nTypes_+i].y != 0.f) wideRows |= 1ull << i;
+  }
+  if (wide_) log_printf("# Wide LJ types: %d, active rows %016llx\n", nTypes_, wideRows);
+  if (shortCoulomb_ && !wide_) log_printf("# Separate electrostatics %.4f A and LJ %.4f A cutoffs; active LJ rows %08x\n",
                                 electroCut_, p.cutoff, ljRows_);
 
   // Exclusions (CSR, sorted) for bpairs
@@ -1709,13 +1730,15 @@ Nonbonded::Nonbonded(const Topology& top, const NonbondedParams& p, const Box& b
   // Enable the measured policy only for rigid solvent with LJ-inactive H and
   // the tensorized short-Coulomb/BCC path. Nothing here is used to justify
   // coverage: the geometry and displacement certificates below do that.
-  const bool roleSupported=shortCoulomb_ && nTypes_<=kMaxSharedTypes;
+  const unsigned long long rows = wide_ ? wideRows : ljRows_;
+  unsigned long long oxygen = 0;
+  const bool roleSupported=shortCoulomb_ && (nTypes_<=kMaxSharedTypes || wide_);
   bool autoRole=false;
   if (!roleOpt && !explicitRole3 && !std::getenv("ACEMD_NB_AHEAD") && roleSupported && p_.switching &&
       (tensor || tensorForWaterRoles) &&
       p_.esp && p_.esp->bcc && p_.esp->P==4 && !p_.esp->bccSI.empty() && rigidBody.size()==(size_t)n_) {
     int nInactive=0,nWaterH=0;
-    for (int k=0;k<n_;++k) if (!(ljRows_ & (1u<<top.ljType[k]))) {
+    for (int k=0;k<n_;++k) if (!(rows & (1ull<<top.ljType[k]))) {
       ++nInactive;
       nWaterH += rigidBody[k]>=0 && top.mass[k]<5.0;  // rigid water H (water H is never repartitioned)
     }
@@ -1764,13 +1787,13 @@ Nonbonded::Nonbonded(const Topology& top, const NonbondedParams& p, const Box& b
     // its atoms are rigid O sites. This avoids any per-atom role storage.
     if (!roleSupported || rigidBody.size()!=(size_t)n_ || explicitRole)
       fail("ACEMD_NB_ROLE3 requires a packable separate LJ cutoff, rigid bodies and no explicit two-role guard");
-    unsigned rigidO=0u, other=0u;
+    unsigned long long rigidO=0, other=0;
     for (int a=0;a<n_;++a) {
-      const unsigned m=1u<<top.ljType[a];
+      const unsigned long long m=1ull<<top.ljType[a];
       if (rigidBody[a]>=0 && top.mass[a]>8.0) rigidO|=m;  // the O of a rigid water
       else other|=m;
     }
-    const unsigned oRows=rigidO & ~other & ljRows_;
+    const unsigned long long oRows=rigidO & ~other & rows;
     if (explicitRole3 && !oRows) fail("ACEMD_NB_ROLE3 found no exclusively rigid-water oxygen type");
     int nLowO=0;
     for (int a=0;a<n_;++a) nLowO+=(oRows>>top.ljType[a]) & 1u;
@@ -1799,7 +1822,8 @@ Nonbonded::Nonbonded(const Topology& top, const NonbondedParams& p, const Box& b
         const double n=std::sqrt(2.*sq(d-dq+H)+H*(V-2*H));
         return unsigned(__half_as_ushort(__float2half_ru(std::nextafter(float(n),INFINITY))));
       };
-      role3_ = {oRows,make_float3(split(dq),split(doo),split(da)),product(doo)|(product(da)<<16),
+      oxygen = oRows;
+      role3_ = {wide_ ? (oRows ? kWideOxygenRows : 0u) : unsigned(oRows),make_float3(split(dq),split(doo),split(da)),product(doo)|(product(da)<<16),
                 make_float3(dq,doo,da),make_float2(float(Q),float(L))};
       roleTravel_=true;
       maxDisplacement_=std::max({dq,doo,da});
@@ -1809,12 +1833,43 @@ Nonbonded::Nonbonded(const Topology& top, const NonbondedParams& p, const Box& b
       // The max guarded radius bounds the numeric domain even if Q/Q is
       // wider than the LJ-active/active radius. The scalar path uses role3_.
       listR2_=make_float3(float(mx*mx),float(mx*mx),float(mx*mx));
-      log_printf("# Final travel plan (%s): Q %.3f A/%.2f steps, rigid O %.3f A/%.2f, other LJ %.3f A/%.2f; clip %.2f; O rows %08x\n",
+      log_printf("# Final travel plan (%s): Q %.3f A/%.2f steps, rigid O %.3f A/%.2f, other LJ %.3f A/%.2f; clip %.2f; O rows %016llx\n",
                   explicitRole3?"explicit":"auto",dq,aq,doo,ao,da,aa,clip,oRows);
     }
   }
+  if (wide_) {
+    std::vector<int> tagged = top.ljType;
+    for (int& type : tagged) {
+      const auto bit = 1ull << type;
+      const int role = (oxygen & bit) ? kWideOxygenRole : (rows & bit) ? kWideLJRole : 0;
+      type = (type << kWideRoleBits) | role;
+    }
+    type_.upload(tagged);
+    ljRows_ = kWideActiveRows;
+    if (p_.wideTriangle) {
+      std::vector<float2> triangle;
+      bool symmetric = true;
+      triangle.reserve(nTypes_*(nTypes_+1)/2);
+      for (int i = 0; i < nTypes_; ++i)
+        for (int j = 0; j <= i; ++j) {
+          const auto a = lj[i*nTypes_+j], b = lj[j*nTypes_+i];
+          symmetric &= a.x == b.x && a.y == b.y;
+          triangle.push_back(a);
+        }
+      // The triangle helps while it preserves the eight resident pair
+      // blocks. Use the read-only global table when shared memory is tight.
+      int blocks = 0;
+      auto kernel = pair_kernel<false,true,true,true,true,true,true,false,true,false,false,true,false,true>;
+      CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, kernel, 32*kPairWarps,
+                                                                sizeof(float2)*triangle.size()));
+      if (symmetric && blocks >= 8) {
+        wideTriangle_ = true;
+        ljTriangle_.upload(triangle);
+      }
+    }
+  }
   setup_geometry(tensor || (tensorForWaterRoles && tryAuto3 && role3_.oxygenRows));
-  if (shortCoulomb_ && nTypes_<=kMaxSharedTypes && cellMorton_) {
+  if (roleSupported && cellMorton_) {
     if (roleSortOption) roleSort_=std::clamp(std::atoi(roleSortOption),0,3);
     else if (tryAuto3 && role3_.oxygenRows && homeCenter_.size() && !std::getenv("ACEMD_NO_FUSE_REBUILD")) roleSort_=2;
     if (roleSort_) log_printf("# Alternating LJ-role cell ordering and direct evaluation mode %d\n",roleSort_);
@@ -2066,6 +2121,34 @@ static PairKernelPtr choose_pair_kernel(const NonbondedParams& P, int nTypes, bo
   return pk;
 }
 
+template<bool Shared, bool Ext, bool Short>
+static PairKernelPtr choose_wide_force(bool fuse, bool tensor, bool role3, bool qRows, bool square) {
+  if (!fuse) return pair_kernel<false,true,true,Shared,false,Short,false,false,Ext,false,false,Shared,false,true>;
+  if (!tensor) {
+    if constexpr (Short)
+      if (role3) return pair_kernel<false,true,true,Shared,true,true,false,false,Ext,true,false,Shared,false,true>;
+    return pair_kernel<false,true,true,Shared,true,Short,false,false,Ext,false,false,Shared,false,true>;
+  }
+  if constexpr (Short) if (role3) {
+    if (qRows) {
+      if (square) return pair_kernel<false,true,true,Shared,true,true,true,false,Ext,true,true,Shared,true,true>;
+      return pair_kernel<false,true,true,Shared,true,true,true,false,Ext,true,true,Shared,false,true>;
+    }
+    return pair_kernel<false,true,true,Shared,true,true,true,false,Ext,true,false,Shared,false,true>;
+  }
+  return pair_kernel<false,true,true,Shared,true,Short,true,false,Ext,false,false,Shared,false,true>;
+}
+
+template<bool Shared, bool Ext>
+static PairKernelPtr choose_wide_pair(bool energy, bool fuse, bool shortCoulomb, bool tensor,
+                                      bool role3, bool qRows, bool square) {
+  if (energy) return shortCoulomb ?
+      pair_kernel<true,true,true,false,false,true,false,false,Ext,false,false,false,false,true> :
+      pair_kernel<true,true,true,false,false,false,false,false,Ext,false,false,false,false,true>;
+  if (shortCoulomb) return choose_wide_force<Shared,Ext,true>(fuse,tensor,role3,qRows,square);
+  return choose_wide_force<Shared,Ext,false>(fuse,tensor,role3,qRows,square);
+}
+
 void Nonbonded::compute(const float4* pos, float3* force, double* energy, bool withEnergy, cudaStream_t s, bool needsLists, bool bufferCleared) {
   if (small_) {
     auto k = withEnergy ? small_pairs_kernel<true> : small_pairs_kernel<false>;
@@ -2078,7 +2161,7 @@ void Nonbonded::compute(const float4* pos, float3* force, double* energy, bool w
   const static bool attemptFuse = std::getenv("ACEMD_NO_FUSE_REBUILD") == nullptr;
   // fused list rebuild: switched LJ, or LJ-PME's unswitched single cutoff
   const bool fuse = needsLists && attemptFuse && !withEnergy && p_.esp && (p_.switching || p_.ljpmeBeta > 0.f) &&
-                    nTypes_ <= kMaxSharedTypes;
+                    (nTypes_ <= kMaxSharedTypes || wide_);
   if (needsLists && !fuse) build_pairs(s);
   float rc2 = p_.cutoff * p_.cutoff;
   const int stride = force_stride();
@@ -2088,7 +2171,7 @@ void Nonbonded::compute(const float4* pos, float3* force, double* energy, bool w
   const bool ext = (p_.switching && p_.openmmSwitch) || p_.ljpmeBeta > 0.f;
   PairKernelPtr pk = ext ? choose_pair_kernel<true>(p_, nTypes_, withEnergy, fuse, shortCoulomb_, homeCenter_.size())
                          : choose_pair_kernel<false>(p_, nTypes_, withEnergy, fuse, shortCoulomb_, homeCenter_.size());
-  const bool triangle=!withEnergy && useTriangle_[fuse];
+  const bool triangle=!withEnergy && (useTriangle_[fuse] || wideTriangle_);
   if (!withEnergy && p_.esp && p_.switching && nTypes_<=kMaxSharedTypes) {
     const bool tensor=fuse && homeCenter_.size();
     const bool role3=fuse && role3_.oxygenRows;
@@ -2102,6 +2185,21 @@ void Nonbonded::compute(const float4* pos, float3* force, double* energy, bool w
                          : shared_force_kernel<true,false>(fuse,tensor,shortCoulomb_,p_.sharedRamp,role3,qRows,square))
                   : (ext ? shared_force_kernel<false,true>(fuse,tensor,shortCoulomb_,p_.sharedRamp,role3,qRows,square)
                          : shared_force_kernel<false,false>(fuse,tensor,shortCoulomb_,p_.sharedRamp,role3,qRows,square));
+  }
+  if (wide_) {
+    const bool tensor=fuse && homeCenter_.size();
+    const bool role3=fuse && role3_.oxygenRows;
+    const bool qRows=role3 && tensor && roleSort_>=2;
+    const static bool squareForce = []{
+      const char* value = std::getenv("ACEMD_NB_COMPOSED_FORCE");
+      return !value || std::atoi(value)!=0;
+    }();
+    const bool square=qRows && shortCoulomb_ && p_.esp->bccNearSquare.size()==4 && squareForce;
+    if (triangle) ljBytes=sizeof(float2)*ljTriangle_.size();
+    pk = triangle ? (ext ? choose_wide_pair<true,true>(withEnergy,fuse,shortCoulomb_,tensor,role3,qRows,square)
+                         : choose_wide_pair<true,false>(withEnergy,fuse,shortCoulomb_,tensor,role3,qRows,square))
+                  : (ext ? choose_wide_pair<false,true>(withEnergy,fuse,shortCoulomb_,tensor,role3,qRows,square)
+                         : choose_wide_pair<false,false>(withEnergy,fuse,shortCoulomb_,tensor,role3,qRows,square));
   }
   if (!withEnergy && std::getenv("ACEMD_NB_OCC")) {
     static bool reported[2]{};

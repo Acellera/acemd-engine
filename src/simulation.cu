@@ -650,6 +650,12 @@ Simulation::Simulation(const EngineInput& in) : cfg_(in.cfg) {
   // switch, its short Coulomb list leaked energy (CHARMM dhfr, 12 A / 10 A switch, 0.5 fs: +1.7 K/ns NVE drift, against
   // +0.03 with the prolate mesh and -0.07 with OpenMM-style PME), so longer cutoffs use the prolate mesh.
   constexpr double kBccMaxCutoff = 9.0;
+  const char* wideLJ = std::getenv("ACEMD_NB_WIDE_LJ");
+  np.wideTypes = top_.nLjTypes > 32 && top_.nLjTypes <= Nonbonded::kMaxWideLJTypes &&
+                 cfg_.bccmesh && cfg_.cutoff <= kBccMaxCutoff && !cfg_.ljpme && !cfg_.barostat &&
+                 !cfg_.deterministic && !cfg_.fastmode && !cfg_.compactlj && cfg_.minimize == 0 &&
+                 !in.sys.gb && top_.vsites.empty() && (!wideLJ || std::strcmp(wideLJ, "0") != 0);
+  np.wideTriangle = np.wideTypes && (!wideLJ || std::strcmp(wideLJ, "global") != 0);
   if (esp) {
     const char* cutoffOverride = std::getenv("ACEMD_ELECTRO_CUTOFF");
     const double electroCut = cutoffOverride ? std::stod(cutoffOverride) : cfg_.cutoff;
@@ -675,7 +681,7 @@ Simulation::Simulation(const EngineInput& in) : cfg_(in.cfg) {
       const double roh = qw2 > 0 ? oh / qw2 : .9572, rhh = qw2 > 0 ? hh / qw2 : 1.5139006545273224;
       // composed near split (with the force budget, or fastmode) only where the measured kernels use it (switched LJ,
       // packable types); an explicit bccratio without fastmode keeps the unrestricted fit
-      const bool formFit = (cfg_.fastmode || cfg_.bccratio <= 0) && cfg_.switching && top_.nLjTypes <= 32 && q2 > 0;
+      const bool formFit = (cfg_.fastmode || cfg_.bccratio <= 0) && cfg_.switching && (top_.nLjTypes <= 32 || np.wideTypes) && q2 > 0;
       const double squareBudget = formFit ? .009 * std::sqrt(n_) / (kCoulomb * q2) : 0.;
       auto fit = [&](double rc) { return make_bcc_ortho(boxDims_, rc, w, 1, w, roh, rhh, squareBudget); };
       const double fixedCut = cfg_.ljpme ? cfg_.cutoff : std::max(0., cfg_.bccratio) * *hi;
