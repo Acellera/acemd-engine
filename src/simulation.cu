@@ -323,6 +323,43 @@ std::vector<int> molecule_reference_atoms(const Topology& top) {
   return ref;
 }
 
+struct FourSiteWater {
+  int chargeSite = -1;
+  double siteHydrogen = 0.;
+};
+
+std::vector<FourSiteWater> rigid_four_site_water(const Topology& top, const ConstraintSetup& cs,
+                                               const std::vector<int>& body) {
+  std::vector<int> parentUses(top.natoms, 0);
+  for (const auto& site : top.vsites)
+    for (int k = 0; k < site.n; ++k) ++parentUses[site.p[k]];
+  std::vector<FourSiteWater> waters(cs.clusters.size());
+  for (const auto& site : top.vsites) {
+    if (site.n != 3 || top.mass[site.atom] != 0. || parentUses[site.atom]) continue;
+    const int c = body[site.p[0]];
+    if (c < 0) continue;
+    const auto& g = cs.clusters[c];
+    double weights[3];
+    bool match = true;
+    for (int k = 0; k < 3; ++k) {
+      const auto* p = std::find(site.p, site.p + 3, g.atom[k]);
+      if (p == site.p + 3 || parentUses[g.atom[k]] != 1) { match = false; break; }
+      weights[k] = site.w[p - site.p];
+    }
+    if (!match || !(std::fabs(weights[0] + weights[1] + weights[2] - 1.) <= 1e-8 &&
+                    std::fabs(weights[1] - weights[2]) <= 1e-8)) continue;
+    const double h = top.charge[g.atom[1]], j = top.charge[g.atom[2]], m = top.charge[site.atom];
+    if (top.charge[g.atom[0]] != 0. || m == 0. ||
+        !(std::fabs(h - j) <= 1e-4 && std::fabs(m + h + j) <= 1e-4)) continue;
+    // The projected O-to-H-midpoint distance is sqrt(dOH^2 - dHH^2/4).
+    // M lies on this bisector, and M-to-midpoint is wO times that distance.
+    const double hhQuarter = 0.25 * g.d2[2];
+    const double altitude2 = 0.5 * (double(g.d2[0]) + g.d2[1]) - hhQuarter;
+    if (altitude2 > 0.) waters[c] = {site.atom, std::sqrt(weights[0] * weights[0] * altitude2 + hhQuarter)};
+  }
+  return waters;
+}
+
 }  // namespace
 
 Simulation::Simulation(const EngineInput& in) : cfg_(in.cfg) {
@@ -646,6 +683,14 @@ Simulation::Simulation(const EngineInput& in) : cfg_(in.cfg) {
                            cfg_.minimize == 0 && (cfg_.timestep == 2.0 || cfg_.timestep == 4.0);
   if (!cfg_.pme) np.rfDielectric = (float)cfg_.rfDielectric;
   const bool esp = cfg_.pme && cfg_.esp;
+  std::vector<int> rigidBody(n_, -1);
+  for (size_t c = 0; c < cs.clusters.size(); ++c)
+    if (cs.clusters[c].isWater)
+      for (int k = 0; k < 3; ++k) rigidBody[cs.clusters[c].atom[k]] = (int)c;
+  const bool fitFourSite = esp && cfg_.bccmesh && !top_.vsites.empty() && cs.nWaters > 0 && !box_.tri &&
+                           !cfg_.barostat && !cfg_.ljpme && !top_.charmm && cfg_.minimize == 0;
+  const auto fourSiteWater = fitFourSite ? rigid_four_site_water(top_, cs, rigidBody)
+                                       : std::vector<FourSiteWater>{};
   // The automatic BCC design is validated up to ACEMD 4's default 9 A cutoff. With a longer LJ cutoff and the LJ
   // switch, its short Coulomb list leaked energy (CHARMM dhfr, 12 A / 10 A switch, 0.5 fs: +1.7 K/ns NVE drift, against
   // +0.03 with the prolate mesh and -0.07 with OpenMM-style PME), so longer cutoffs use the prolate mesh.
@@ -663,12 +708,14 @@ Simulation::Simulation(const EngineInput& in) : cfg_(in.cfg) {
       const double hmin = *lo / 32, hmax = *hi / 32;
       const double q2 = std::inner_product(top_.charge.begin(), top_.charge.end(), top_.charge.begin(), 0.0);
       double qw2 = 0, oh = 0, hh = 0;  // charge-square weighted rigid three-site water geometry
-      for (const auto& g : cs.clusters) if (g.isWater) {
-        const double o = top_.charge[g.atom[0]], h = top_.charge[g.atom[1]], j = top_.charge[g.atom[2]];
+      for (size_t c = 0; c < cs.clusters.size(); ++c) if (const auto& g = cs.clusters[c]; g.isWater) {
+        const bool chargeOnSite = !fourSiteWater.empty() && fourSiteWater[c].chargeSite >= 0;
+        const int center = chargeOnSite ? fourSiteWater[c].chargeSite : g.atom[0];
+        const double o = top_.charge[center], h = top_.charge[g.atom[1]], j = top_.charge[g.atom[2]];
         if (std::fabs(o + h + j) > 1.e-4 || std::fabs(h - j) > 1.e-4) continue;
         const double qw = o * o + h * h + j * j;
         qw2 += qw;
-        oh += qw * std::sqrt(g.d2[0]);
+        oh += qw * (chargeOnSite ? fourSiteWater[c].siteHydrogen : std::sqrt(g.d2[0]));
         hh += qw * std::sqrt(g.d2[2]);
       }
       const double w = q2 > 0 ? std::min(1., qw2 / q2) : 0.;
@@ -780,10 +827,9 @@ Simulation::Simulation(const EngineInput& in) : cfg_(in.cfg) {
       }
     np.minCellEdge = std::max(edge, 0.5f * np.pairlist);
   }
-  std::vector<int> rigidBody(n_, -1);  // SETTLE/M-SHAKE waters are rigid triangles
-  for (size_t c = 0; c < cs.clusters.size(); ++c)
-    if (cs.clusters[c].isWater)
-      for (int k = 0; k < 3; ++k) rigidBody[cs.clusters[c].atom[k]] = (int)c;
+  if (esp_.bcc)
+    for (size_t c = 0; c < fourSiteWater.size(); ++c)
+      if (fourSiteWater[c].chargeSite >= 0) rigidBody[fourSiteWater[c].chargeSite] = (int)c;
   nonbonded_ = std::make_unique<Nonbonded>(top_, np, box_, rigidBody);
   np_ = np;
   rigidBody_ = rigidBody;

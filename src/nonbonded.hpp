@@ -72,7 +72,7 @@ class Nonbonded {
   static constexpr int kPairsPerIset = 13 * kCellCap;  // j candidates (home + plate) per i-set
 
   // rigidBody: per atom, the index of the rigid body (e.g. SETTLE water) it belongs to, or -1.
-  // Corrections between atoms of one rigid body move nothing and are only evaluated for energies.
+  // Corrections between massive atoms of one rigid body move nothing and are only evaluated for energies.
   Nonbonded(const Topology& top, const NonbondedParams& p, const Box& box, const std::vector<int>& rigidBody = {});
   ~Nonbonded();
   Nonbonded(const Nonbonded&) = delete;
