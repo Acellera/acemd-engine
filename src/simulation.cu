@@ -767,18 +767,9 @@ Simulation::Simulation(const EngineInput& in) : cfg_(in.cfg) {
   if (cfg_.ljpme) {
     ljpmeBeta = dispersion_beta(cfg_.cutoff, cfg_.ljpmetolerance);
     np.ljpmeBeta = (float)ljpmeBeta;
-    // Cells larger than half the list (measured best for a 6.5 A cutoff: 0.7 x the list radius)
-    // Cells larger than half the list (swept 0.6-0.8 x the list with skins 1.0-2.0 A: 0.7-0.8 and 1.5 A best), but
-    // a brick of two cells plus the drift margin must span at most 6 points of the 32^3 BCC mesh, the tile of the
-    // fused Coulomb + dispersion kernels: edge <= 3 h - skin/2 on every axis.
-    float edge = 0.7f * np.pairlist;
-    if (esp_.bcc)
-      for (int d = 0; d < 3; ++d) {
-        const double h = boxDims_[d] / 32.0, emax = 3.0 * h - 0.5 * (np.pairlist - np.cutoff);
-        const int n = (int)std::ceil(boxDims_[d] / emax - 1e-9);   // cells needed so that L/n <= emax
-        edge = std::min(edge, (float)(boxDims_[d] / n));
-      }
-    np.minCellEdge = std::max(edge, 0.5f * np.pairlist);
+    // At the LJ-PME cutoff larger cells can overflow the fixed-capacity list.
+    // Use the smallest edge permitted by the pair stencil.
+    np.minCellEdge = 0.5f * np.pairlist;
   }
   std::vector<int> rigidBody(n_, -1);  // SETTLE/M-SHAKE waters are rigid triangles
   for (size_t c = 0; c < cs.clusters.size(); ++c)
@@ -845,7 +836,9 @@ Simulation::Simulation(const EngineInput& in) : cfg_(in.cfg) {
     std::vector<float4> p0;
     pos_.download(p0, stream_);
     CUDA_CHECK(cudaStreamSynchronize(stream_));
-    if (pme_ && pme_->supports_dispersion() && cfg_.ljpmegrid == 0 && !std::getenv("ACEMD_LJPME_SEPARATE")) {
+    const int tile = pme_ ? pme_->dispersion_tile(nonbonded_->cells(), box_) : 0;
+    if (tile > 0) log_printf("# LJ-PME BCC tile %d\n", tile);
+    if (tile > 0 && tile <= Pme::kMaxDispersionTile && cfg_.ljpmegrid == 0 && !std::getenv("ACEMD_LJPME_SEPARATE")) {
       // Combined mesh: dispersion on the Coulomb BCC lattice, spread / transformed / gathered in the same pass
       const auto t0 = std::chrono::steady_clock::now();
       const std::vector<double> si(esp_.bccSI.begin(), esp_.bccSI.end());
@@ -853,7 +846,7 @@ Simulation::Simulation(const EngineInput& in) : cfg_(in.cfg) {
       const BccDispersion d = design_bcc_dispersion(L, si, ljpmeBeta, 32);
       double s1 = 0, s2 = 0;
       for (float v : c) { s1 += v; s2 += (double)v * v; }
-      pme_->enable_dispersion(c, d.plus, d.minus, d.selfPerC2 * s2 + d.zeroMode * s1 * s1);
+      pme_->enable_dispersion(c, d.plus, d.minus, d.selfPerC2 * s2 + d.zeroMode * s1 * s1, tile);
       log_printf("# LJ-PME dispersion on the Coulomb BCC mesh (combined pass), designed in %.2f s\n",
                   std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     } else {

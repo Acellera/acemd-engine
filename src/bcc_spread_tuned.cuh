@@ -3,14 +3,14 @@
 // Keep the inherited 32-bit fixed-point sums, support bound and output layout.
 // Included privately by pme.cu.
 // D: also spread the LJ-PME dispersion coefficients (coef, per atom) into gridD with the same weights.
-template<int Guard=0, bool D=false>
-__global__ void __launch_bounds__(128)
-bcc_spread_si4(CellView cv,float3 gs,float3 margin,float* grid,const int* rebuild=nullptr,
-               float* gridD=nullptr,const float* __restrict__ coef=nullptr) {
+template<int T, int Guard, bool D>
+__device__ __forceinline__
+void spread_si4_tile(CellView cv,float3 gs,float3 margin,float* grid,const int* rebuild,
+                     float* gridD,const float* __restrict__ coef) {
   // The flag is immutable after displacement. An inactive CTA never
   // reads cell memory or touches the grid, even when the other branch runs.
   if constexpr (Guard != 0) if (bool(*rebuild) != (Guard > 0)) return;
-  constexpr int B=128,T=10,S=T,N=32,RS=34,RN=N*N*RS;
+  constexpr int B=128,S=T,N=32,RS=34,RN=N*N*RS;
   __shared__ int tile[T*T*S],start[9],cell[8];
   __shared__ int tileD[D?T*T*S:1];
   const int tid=threadIdx.x,cos=blockIdx.x&1,brick=blockIdx.x>>1;
@@ -84,4 +84,18 @@ bcc_spread_si4(CellView cv,float3 gs,float3 margin,float* grid,const int* rebuil
     if(val)atomicAdd(grid+g,val*kInvGridFix);
     if constexpr(D){const int vd=tileD[(x*T+y)*S+z];if(vd)atomicAdd(gridD+g,vd*kInvGridFix);}
   }
+}
+
+template<int Guard=0, bool D=false>
+__global__ void __launch_bounds__(128)
+bcc_spread_si4(CellView cv,float3 gs,float3 margin,float* grid,const int* rebuild=nullptr,
+               float* gridD=nullptr,const float* __restrict__ coef=nullptr) {
+  spread_si4_tile<10,Guard,D>(cv,gs,margin,grid,rebuild,gridD,coef);
+}
+
+template<int T, int Guard>
+__global__ void __launch_bounds__(128)
+bcc_spread_disp(CellView cv,float3 gs,float3 margin,float* grid,const int* rebuild,
+                float* gridD,const float* __restrict__ coef) {
+  spread_si4_tile<T,Guard,true>(cv,gs,margin,grid,rebuild,gridD,coef);
 }
