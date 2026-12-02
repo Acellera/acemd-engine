@@ -130,6 +130,7 @@ class Nonbonded {
   NonbondedParams p_;
   Box box_;
   int nTypes_;
+  int directForce_ = 0;
   float electroCut_ = 0.f;
   unsigned ljRows_ = ~0u;
   int roleSort_ = 0;

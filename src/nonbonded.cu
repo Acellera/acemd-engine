@@ -1,4 +1,5 @@
 #include "nonbonded.hpp"
+#include "ewald_direct.cuh"
 #include "hilbert_order.cuh"
 
 #include <cuda_fp16.h>
@@ -854,6 +855,27 @@ struct KernelParams {
 };
 __constant__ KernelParams cK;
 
+// Keep the original specialization for energy, ESP and unsupported cutoffs.
+enum { kDirectExact, kDirectScaledErfc, kDirectReactionField };
+
+static bool use_scaled_erfc(float alpha, float cutoff) {
+  // Leave room for rounding in the device computation of alpha*r.
+  const double end=double(alpha)*cutoff*(1.+1.e-6);
+  if (!(end>0. && end<=direct_ewald::kMaxArgument)) return false;
+  const double twoOverRootPi=2./std::sqrt(std::acos(-1.));
+  constexpr int samples=16384;
+  for (int i=0;i<=samples;++i) {
+    const float a=float(end*i/samples);
+    const double x=a;
+    const double scaled=std::exp(x*x)*std::erfc(x);
+    const double reference=scaled+twoOverRootPi*x;
+    const double candidate=fmaf(direct_ewald::kTwoOverRootPi,a,direct_ewald::scaled_erfc(a));
+    if (!(std::abs(candidate-reference)<=5.e-7*reference)) return false;
+  }
+  return true;
+}
+
+
 // Power series sum c_k y^k (Horner), fixed length N
 template <int N>
 __device__ __forceinline__ float horner(const float* c, float y) {
@@ -917,7 +939,7 @@ __device__ __forceinline__ float near_coulomb_coefficient(float r2,float ir,floa
 // set_kernel_params checks both); without SWITCH, Ext is LJ-PME alone.
 // CoulombOnly: rows certified LJ-free (no table access); Triangle: lower-triangle LJ table; Square: composed near split.
 template <bool E, bool ESP, bool SWITCH, bool ShortCoulomb, bool SharedRamp, bool Ext, bool CoulombOnly = false,
-          bool Triangle = false, bool Square = false>
+          bool Triangle = false, bool Square = false, int Direct = kDirectExact>
 __device__ __forceinline__ void interact(JEntry& j, unsigned int urBit, float3 posI, float qI, int typeI,
                                          const float2* __restrict__ lj, int nTypes, float rc2, float3& fI,
                                          float& eVdw, float& eElec) {
@@ -1008,15 +1030,27 @@ __device__ __forceinline__ void interact(JEntry& j, unsigned int urBit, float3 p
       j.f.x -= dx * dw; j.f.y -= dy * dw; j.f.z -= dz * dw;
       return;
     }
-    // Gaussian (Ewald) split: erfc to full single precision (the 1.5e-7 absolute error of the Abramowitz-Stegun
-    // approximation biased totals of large systems by ~1 kcal/mol)
-    const float a = r2 * ir * cK.alpha, ex = __expf(-a * a);
-    const float erfcA = erfcf(a);
-    const float cw = c * erfcA * ir;  // Coulomb energy (plus the reaction field without PME)
-    const float dw = dwLJ - ir2 * (c * ex * (1.1283791671f * cK.alpha) + cw) + 2.f * c * cK.krf;  // (dE/dr)/r
-    if (E) {
-      eVdw += eLJ;
-      eElec += cw + c * fmaf(cK.krf, r2, -cK.crf);
+    float dw;
+    if constexpr (Direct==kDirectReactionField) {
+      static_assert(!E && !ESP);
+      dw = dwLJ - ir2 * (c * ir) + 2.f * c * cK.krf;
+    } else if constexpr (Direct==kDirectScaledErfc) {
+      static_assert(!E && !ESP);
+      const float a=r2*ir*cK.alpha;
+      const float ex=__expf(-a*a);
+      const float factor=fmaf(ir,direct_ewald::scaled_erfc(a),direct_ewald::kTwoOverRootPi*cK.alpha);
+      dw=dwLJ-ir2*(c*ex*factor);
+    } else {
+      // Gaussian (Ewald) split: erfc to full single precision (the 1.5e-7 absolute error of the Abramowitz-Stegun
+      // approximation biased totals of large systems by ~1 kcal/mol)
+      const float a = r2 * ir * cK.alpha, ex = __expf(-a * a);
+      const float erfcA = erfcf(a);
+      const float cw = c * erfcA * ir;  // Coulomb energy (plus the reaction field without PME)
+      dw = dwLJ - ir2 * (c * ex * (1.1283791671f * cK.alpha) + cw) + 2.f * c * cK.krf;  // (dE/dr)/r
+      if (E) {
+        eVdw += eLJ;
+        eElec += cw + c * fmaf(cK.krf, r2, -cK.crf);
+      }
     }
     fI.x += dx * dw; fI.y += dy * dw; fI.z += dz * dw;
     j.f.x -= dx * dw; j.f.y -= dy * dw; j.f.z -= dz * dw;
@@ -1138,7 +1172,7 @@ __global__ void small_pairs_kernel(int n, const float4* __restrict__ pos, const 
 }
 
 template <bool E, bool ESP, bool SWITCH, bool LJS, bool Fused = false, bool ShortCoulomb = false, bool Tensor=false, bool SharedRamp=false, bool Ext=true,
-          bool Role3=false, bool QRows=false, bool Triangle=false, bool Square=false>
+          bool Role3=false, bool QRows=false, bool Triangle=false, bool Square=false, int Direct=kDirectExact>
 __global__ void __launch_bounds__(32 * kPairWarps, 8)
     pair_kernel(int nCells, const int* __restrict__ cellOrder, const int* __restrict__ count, const int* __restrict__ cellType,
                 const float4* __restrict__ cellPos, const int* __restrict__ stencilCell,
@@ -1249,7 +1283,7 @@ __global__ void __launch_bounds__(32 * kPairWarps, 8)
         for (unsigned int urBit = 1u << 24; urBit; urBit <<= 1) {
 #pragma unroll
           for (int m = 0; m < batch; ++m)
-            interact<E, ESP, SWITCH, ShortCoulomb, SharedRamp,Ext,CoulombOnly,Triangle,Square>(j[m], urBit, posI, qI, typeI, lj, nTypes, rc2, fI, eVdw, eElec);
+            interact<E, ESP, SWITCH, ShortCoulomb, SharedRamp,Ext,CoulombOnly,Triangle,Square,Direct>(j[m], urBit, posI, qI, typeI, lj, nTypes, rc2, fI, eVdw, eElec);
           // rotate the i-set down by one lane within its kW-lane segment (ACEMD nonbonded_nt_pair)
           int src = (lane & ~(kW - 1)) | ((lane + 1) & (kW - 1));
           qI = __shfl_sync(0xffffffffu, qI, src);
@@ -1286,7 +1320,7 @@ __global__ void __launch_bounds__(32 * kPairWarps, 8)
           j.pp = (j.pp & 0xFFFFFFu) | (((mask >> rot) | (mask << (kW-rot))) << 24);
           const int src = (lane & ~(kW-1)) | ((lane+2) & (kW-1));
           for (int r=0;r<kW;r+=2) {
-            interact<E,ESP,SWITCH,ShortCoulomb,SharedRamp,Ext,CoulombOnly,Triangle,Square>(j,1u<<(24+r),posI,qI,typeI,lj,nTypes,rc2,fI,eVdw,eElec);
+            interact<E,ESP,SWITCH,ShortCoulomb,SharedRamp,Ext,CoulombOnly,Triangle,Square,Direct>(j,1u<<(24+r),posI,qI,typeI,lj,nTypes,rc2,fI,eVdw,eElec);
             qI = __shfl_sync(0xffffffffu,qI,src);
             if constexpr (!CoulombOnly) typeI = __shfl_sync(0xffffffffu,typeI,src);
             posI.x = __shfl_sync(0xffffffffu,posI.x,src);
@@ -1558,6 +1592,10 @@ bool Nonbonded::set_box(const Box& box, const EspSplit* esp, cudaStream_t s) {
 
 Nonbonded::Nonbonded(const Topology& top, const NonbondedParams& p, const Box& box, const std::vector<int>& rigidBody)
     : n_(top.natoms), p_(p), box_(box), nTypes_(top.nLjTypes) {
+  if (!p_.esp && p_.ljpmeBeta==0.f) {
+    directForce_=p_.alpha==0.f ? kDirectReactionField :
+                 use_scaled_erfc(p_.alpha,p_.cutoff) ? kDirectScaledErfc : kDirectExact;
+  }
   const double sqrtC = std::sqrt(kCoulomb);
   std::vector<float> q(n_);
   for (int a = 0; a < n_; ++a) q[a] = (float)(top.charge[a] * sqrtC);
@@ -2037,6 +2075,21 @@ void Nonbonded::update_order(const float4* pos, bool force, cudaStream_t s, bool
 
 // Requires update() to have run since the previous call (cell positions are current).
 using PairKernelPtr = decltype(&pair_kernel<false,true,true,true>);
+
+template <int Direct, bool Ext>
+static PairKernelPtr choose_direct_force_kernel(bool switching, bool shared) {
+#define DIRECT(SWITCH,SHARED) pair_kernel<false,false,SWITCH,SHARED,false,false,false,false,Ext,false,false,false,false,Direct>
+  if (switching) return shared ? DIRECT(true,true) : DIRECT(true,false);
+  return shared ? DIRECT(false,true) : DIRECT(false,false);
+#undef DIRECT
+}
+
+template <int Direct>
+static PairKernelPtr direct_force_kernel(bool switching, bool shared, bool ext) {
+  return ext && switching ? choose_direct_force_kernel<Direct,true>(switching,shared) :
+               choose_direct_force_kernel<Direct,false>(switching,shared);
+}
+
 // The pair-kernel instantiation for these settings; X = Ext (see interact).
 template <bool X>
 static PairKernelPtr choose_pair_kernel(const NonbondedParams& P, int nTypes, bool withEnergy, bool fuse,
@@ -2088,6 +2141,11 @@ void Nonbonded::compute(const float4* pos, float3* force, double* energy, bool w
   const bool ext = (p_.switching && p_.openmmSwitch) || p_.ljpmeBeta > 0.f;
   PairKernelPtr pk = ext ? choose_pair_kernel<true>(p_, nTypes_, withEnergy, fuse, shortCoulomb_, homeCenter_.size())
                          : choose_pair_kernel<false>(p_, nTypes_, withEnergy, fuse, shortCoulomb_, homeCenter_.size());
+  if (!withEnergy && !p_.esp) {
+    const bool shared=nTypes_<=kMaxSharedTypes;
+    if (directForce_==kDirectReactionField) pk=direct_force_kernel<kDirectReactionField>(p_.switching,shared,ext);
+    else if (directForce_==kDirectScaledErfc) pk=direct_force_kernel<kDirectScaledErfc>(p_.switching,shared,ext);
+  }
   const bool triangle=!withEnergy && useTriangle_[fuse];
   if (!withEnergy && p_.esp && p_.switching && nTypes_<=kMaxSharedTypes) {
     const bool tensor=fuse && homeCenter_.size();
