@@ -841,6 +841,7 @@ Simulation::Simulation(const EngineInput& in) : cfg_(in.cfg) {
                             !in.sys.gb && in.restraints.empty() && in.repulsions.empty() && cfg_.minimize == 0 &&
                             (cfg_.timestep == 2.0 || cfg_.timestep == 4.0);
     pme_ = std::make_unique<Pme>(top_.charge, K, alpha, boxDims_, esp ? &esp_ : nullptr, optimizeProlate);
+    if (optimizeProlate && esp && !esp_.bcc) pme_->prepare_prolate_spread(nonbonded_->cells(), box_);
   }
   if (cfg_.ljpme) {
     std::vector<float> c(n_);

@@ -14,6 +14,13 @@ double ewald_coefficient(double cutoff, double tolerance);
 // Smallest even 2,3,5,7-smooth size >= ceil(length / spacing).
 int pme_grid_size(double length, double spacing);
 
+struct ProlateSpreadPlan {
+  int3 brick{}, tile{};
+  dim3 grid{};
+  int zStride = 0, points = 0;
+  int reciprocalY = 0, reciprocalZ = 0;
+};
+
 // ACEMD 2's smooth PME (pme/: NAMD-derived, 4th-order B-splines, orthorhombic box):
 //  1. scale coordinates to grid units (origin at the box centre, as NAMD's lattice)
 //  2. occupancy: each atom claims its grid cell with atomicCAS; losers go to an overflow list
@@ -39,6 +46,7 @@ class Pme {
   // For two mutually exclusive scatter launches using one precleared grid.
   // The caller must join both submissions before finish_spread().
   bool supports_guarded_spread(const CellView& cv, const Box& box) const;
+  void prepare_prolate_spread(const CellView& cv, const Box& box);
   void guarded_spread(const CellView& cv, const Box& box, cudaStream_t s, const int* rebuild, bool onRebuild);
   void finish_spread(const CellView& cv, const Box& box, float3* force, cudaStream_t s);
   bool needs_grid_clear() const { return espP_ > 0; }
@@ -72,6 +80,9 @@ class Pme {
   float espYScale_ = 0.0f;  // ESP: y = |m| * 2 pi rc / cs (0 = Gaussian split)
   bool bcc_ = false, bccSI_ = false;
   const bool optimizedProlate_;
+  ProlateSpreadPlan prolateSpread_;
+  const void* prolateSpreadKernel_ = nullptr;
+  int prolateSafeAtoms_ = 0;
   DeviceBuffer<float4> bccBlend_;
   DeviceBuffer<float2> bccPackedGreen_;
   int bccFFT_ = 0, bccSpread_ = 2, bccGather_ = 3;

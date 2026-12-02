@@ -11,6 +11,7 @@
 #include <algorithm>
 
 #include <cmath>
+#include <limits>
 
 #include "topology.hpp"
 
@@ -241,6 +242,7 @@ __device__ __forceinline__ int wrap_one_image(int m, int k) {
 // nonzero points). Atoms are taken one cell at a time (<= 64), weights computed in parallel.
 constexpr int kSpreadChunk = SPREAD_CHUNK;
 constexpr float kGridFix = 262144.0f, kInvGridFix = 1.0f / 262144.0f;  // 2^18
+#include "prolate_spread.cuh"
 #ifndef SPREAD_CONST_GRID
 #define SPREAD_CONST_GRID 1
 #endif
@@ -668,6 +670,53 @@ static std::vector<float4> bcc_blend(const std::vector<float>& plus, const std::
   return blend;
 }
 
+// Within one grid phase, all P offsets share the same first index.
+// Interval Horner bounds each weight and their sum over that phase.
+static int prolate_safe_atoms(const std::vector<float>& w, int order, int largestGrid, double maxCharge) {
+  constexpr double epsilon = std::numeric_limits<float>::epsilon();
+  double magnitude = 0.0;
+  for (float coefficient : w) magnitude += std::abs(coefficient);
+  const double roundoff = 16 * epsilon * magnitude;
+  const double indexMargin = 8 * epsilon * (largestGrid + order);
+  const auto bounds = [&](double lo, double hi) {
+    const double u0 = 2 * lo - 1, u1 = 2 * hi - 1;
+    double lower = w.back(), upper = lower;
+    for (int k = (int)w.size() - 2; k >= 0; --k) {
+      const auto ends = std::minmax({u0 * lower, u0 * upper, u1 * lower, u1 * upper});
+      lower = ends.first + w[k];
+      upper = ends.second + w[k];
+    }
+    return std::array<double, 2>{lower - roundoff, upper + roundoff};
+  };
+  double absolute = 0.0;
+  constexpr int bins = 256;
+  for (int j = 0; j < bins; ++j) {
+    double sum = 0.0, sumAbs = 0.0, maximum = 0.0;
+    for (int k = 0; k < order; ++k) {
+      const double a = k - 0.5 * order + double(j) / bins - indexMargin;
+      const double b = k - 0.5 * order + double(j + 1) / bins + indexMargin;
+      const double lo = std::max(0.0, std::max(a, -b)) * 2 / order;
+      const double hi = std::max(-a, b) * 2 / order;
+      const auto wlim = bounds(std::clamp(lo * lo - 8 * epsilon, 0.0, 1.0),
+                               std::clamp(hi * hi + 8 * epsilon, 0.0, 1.0));
+      sum += wlim[0];
+      const double maxAbs = std::max(-wlim[0], wlim[1]);
+      sumAbs += maxAbs;
+      maximum = std::max(maximum, maxAbs);
+    }
+    sum -= order * epsilon * sumAbs;
+    if (!(sum > std::numeric_limits<float>::min()) ||
+        maxCharge * kGridFix >= double(std::numeric_limits<float>::max()) * sum / 2) return 0;
+    absolute = std::max(absolute, maximum / sum);
+  }
+  // Allow for the normalizing division, the three weight products and
+  // the final round to nearest. Bound the total absolute contribution,
+  // irrespective of the order of the shared atomics or the charge signs.
+  const double one = std::ceil(maxCharge * kGridFix * absolute * absolute * absolute * 1.001 + 1.0);
+  const double limit = std::numeric_limits<int>::max();
+  return std::isfinite(one) && one <= limit ? int(limit / one) : 0;
+}
+
 Pme::Pme(const std::vector<double>& charge, std::array<int, 3> grid, double alpha, const std::array<double, 3>& box,
          const EspSplit* esp, bool optimizeProlate)
     : n_((int)charge.size()), K_(grid), dim3_(2 * (grid[2] / 2 + 1)), alpha_(alpha),
@@ -728,6 +777,11 @@ Pme::Pme(const std::vector<double>& charge, std::array<int, 3> grid, double alph
       }
     const std::vector<double> pw = cheb_to_power(esp->win), pdw = cheb_to_power(esp->dwin);
     std::vector<float> w(pw.begin(), pw.end()), dw(pdw.begin(), pdw.end());
+    if (optimizedProlate_) {
+      double maxCharge = 0.0;
+      for (float value : q) maxCharge = std::max(maxCharge, std::abs(double(value)));
+      prolateSafeAtoms_ = prolate_safe_atoms(w, espP_, std::max({K_[0], K_[1], K_[2]}), maxCharge);
+    }
     float nrm = (float)esp->winNorm;
     CUDA_CHECK(cudaMemcpyToSymbol(cWin, w.data(), sizeof(float) * kEspWin));
     CUDA_CHECK(cudaMemcpyToSymbol(cDWin, dw.data(), sizeof(float) * (kEspWin - 1)));
@@ -804,6 +858,78 @@ static int spread_geometry(const CellView& cv, const Box& box, int3 K, int P,
   return P+std::max({(int)std::ceil((double)BR*K.x/cv.nc.x+2.0*margin.x),
                     (int)std::ceil((double)BR*K.y/cv.nc.y+2.0*margin.y),
                     (int)std::ceil((double)BR*K.z/cv.nc.z+2.0*margin.z)});
+}
+
+static const void* prolate_spread_kernel(int order) {
+  if (order == 4) return (const void*)esp_spread_brick<4>;
+  if (order == 5) return (const void*)esp_spread_brick<5>;
+  return (const void*)esp_spread_brick<6>;
+}
+
+void Pme::prepare_prolate_spread(const CellView& cv, const Box& box) {
+  if (!optimizedProlate_ || !prolateSafeAtoms_ || std::getenv("ACEMD_ESP_BRICK")) return;
+  constexpr int maxTilePoints = 4096;
+  constexpr int threads = kProlateSpreadThreads;
+  const int3 mesh = make_int3(K_[0], K_[1], K_[2]);
+  float3 gs, margin;
+  const int fixedTile = spread_geometry(cv, box, mesh, espP_, gs, margin);
+  const auto tile = [&](int width, int grid, int cells, float travel) {
+    return espP_ + int(std::ceil(double(width) * grid / cells + 2.0 * travel));
+  };
+  const auto plan = [&](int x, int y, int z) {
+    ProlateSpreadPlan b;
+    b.brick = make_int3(x, y, z);
+    b.tile = make_int3(tile(x, mesh.x, cv.nc.x, margin.x), tile(y, mesh.y, cv.nc.y, margin.y),
+                       tile(z, mesh.z, cv.nc.z, margin.z));
+    b.grid = dim3(blocks_for(cv.nc.x, x), blocks_for(cv.nc.y, y), blocks_for(cv.nc.z, z));
+    if (b.tile.x > mesh.x || b.tile.y > mesh.y || b.tile.z > mesh.z ||
+        std::max({b.tile.x, b.tile.y, b.tile.z}) > maxTilePoints) return b;
+    b.zStride = b.tile.z | 1;
+    const size_t paddedPoints = size_t(b.tile.x) * b.tile.y * b.zStride;
+    if (paddedPoints > maxTilePoints) return b;
+    b.points = (int)paddedPoints;
+    b.reciprocalY = (65536 + b.tile.y - 1) / b.tile.y;
+    b.reciprocalZ = (65536 + b.zStride - 1) / b.zStride;
+    return b;
+  };
+  int device;
+  cudaDeviceProp property{};
+  CUDA_CHECK(cudaGetDevice(&device));
+  CUDA_CHECK(cudaGetDeviceProperties(&property, device));
+  const void* kernel = prolate_spread_kernel(espP_);
+  cudaFuncAttributes attributes{};
+  CUDA_CHECK(cudaFuncGetAttributes(&attributes, kernel));
+  const auto blocks = [](const ProlateSpreadPlan& p) {
+    return size_t(p.grid.x) * p.grid.y * p.grid.z;
+  };
+  size_t bestWork = blocks(plan(2, 2, 2)) * fixedTile * fixedTile * fixedTile;
+  int bestActive = 0;
+  for (int x = 2; x <= 4; ++x) for (int y = 2; y <= 4; ++y) for (int z = 2; z <= 4; ++z) {
+    const auto b = plan(x, y, z);
+    const size_t count = blocks(b);
+    const size_t shared = size_t(b.points) * sizeof(int);
+    if (!b.points || count < size_t(property.multiProcessorCount) ||
+        shared + attributes.sharedSizeBytes > property.sharedMemPerBlock) continue;
+    const size_t work = count * b.tile.x * b.tile.y * b.tile.z;
+    if (work >= bestWork) continue;
+    int active;
+    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&active, kernel, threads, shared));
+    if (!active) continue;
+    bestWork = work;
+    bestActive = active;
+    prolateSpread_ = b;
+    prolateSpreadKernel_ = kernel;
+  }
+  if (prolateSpreadKernel_) {
+    const auto& b = prolateSpread_;
+    log_printf("# Prolate adaptive spread: P %d, brick %d x %d x %d, tile %d x %d x %d, "
+               "%zu blocks, %d threads, %d resident blocks per SM, %d registers, %d safe atoms\n",
+               espP_, b.brick.x, b.brick.y, b.brick.z, b.tile.x, b.tile.y, b.tile.z,
+               blocks(b), threads, bestActive, attributes.numRegs, prolateSafeAtoms_);
+  } else {
+    log_printf("# Prolate adaptive spread fallback: fixed 2 x 2 x 2, cube %d, %zu blocks\n",
+               fixedTile, blocks(plan(2, 2, 2)));
+  }
 }
 
 bool Pme::supports_guarded_spread(const CellView& cv, const Box& box) const {
@@ -930,6 +1056,16 @@ void Pme::spread(const CellView& cv, const Box& box, cudaStream_t s, bool gridCl
     espTile_=spread_geometry(cv, box, K, espP_, gs, margin);
     const int nBlocks=((cv.nc.x+BR-1)/BR)*((cv.nc.y+BR-1)/BR)*((cv.nc.z+BR-1)/BR);
     if (!gridCleared) clear_grid(s);
+    if (prolateSpreadKernel_ && !rebuild) {
+      float* grid = qarr_.data();
+      int pitch = dim3_, safe = prolateSafeAtoms_;
+      auto cells = cv;
+      auto plan = prolateSpread_;
+      void* args[] = {&cells, &gs, &K, &pitch, &margin, &plan, &safe, &grid};
+      CUDA_CHECK(cudaLaunchKernel(prolateSpreadKernel_, plan.grid, dim3(kProlateSpreadThreads),
+                                  args, sizeof(int) * plan.points, s));
+      return;
+    }
     const size_t smem = sizeof(int) * espTile_ * espTile_ * espTile_;
 #define SPREAD_TILE(P,T,G) esp_spread_kernel<P,T,G><<<nBlocks,SPREAD_BLOCK,smem,s>>>(cv,BR,gs,K,espTile_,dim3_,margin,qarr_.data())
     const bool grid32 = SPREAD_CONST_GRID && K.x == 32 && K.y == 32 && K.z == 32;
