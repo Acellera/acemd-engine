@@ -1,6 +1,7 @@
 #include "simulation.hpp"
 #include "bcc_design.hpp"
 #include "compact_lj.hpp"
+#include "compact_lj_c2.hpp"
 #include "gb.hpp"
 
 #include <algorithm>
@@ -37,6 +38,42 @@ double env_num(const char* name, double fallback) {
 // Minimiser line search: largest atom displacement along a direction (A), interval tolerance, evaluation limit
 constexpr double kMinDisplacement = 1.0, kMinTolerance = 1e-2;
 constexpr long kMinMaxEvaluations = 1000000000;
+
+// Predict work in equivalent list-pair slots. For a homogeneous mixture the
+// expected number of neighbors of each kind is proportional to its sphere's
+// volume; only pairs with a nonzero LJ table entry need the larger sphere.
+// The pair and PME streams overlap. The extra fraction of direct work accounts
+// for the rebuilt-list steps, which cannot overlap all their list construction.
+// Reciprocal work has a per-particle term (two 4^3 assignments + contractions)
+// and a mesh term (full complex forward/filter/reverse on N^3). Coarse weights
+// approximate the instruction cost of those kernels; this isn't a timing fit
+// or a physics criterion. Require a clear predicted improvement before changing
+// the lattice, which also avoids a larger grid on reciprocal-limited boxes.
+double bcc_work(const EspSplit& split, int n, double volume, double ljPairFraction, double ljCut, double skin,
+                bool composedNear) {
+  const auto cube=[](double r){return r*r*r;};
+  const double pairs = 2.09439510239319549 * n * double(n) / volume;
+  const double qWeight = composedNear ? 1. : 1.2; // seventh-degree near polynomial vs. composed cubic
+  const double ljWeight = 1.2;
+  const double direct = pairs*((1-ljPairFraction)*cube(split.rc+skin)*qWeight +
+                                ljPairFraction*cube(ljCut+skin)*ljWeight);
+  const double N=split.bccN;
+  const double mesh=90.*n + 6.*cube(N)*std::log2(N)/5.;
+  return std::max(direct,mesh) + .12*direct;
+}
+
+double bcc_lj_pair_fraction(const Topology& top) {
+  const int types=top.nLjTypes;
+  std::vector<double> rho(types);
+  for (int t : top.ljType) ++rho[t];
+  for (double& v : rho) v /= top.natoms;
+  double active=0;
+  for (int i=0; i<types; ++i) for (int j=0; j<types; ++j) {
+    const int k=i*types+j;
+    if (top.ljA[k]!=0 || top.ljB[k]!=0) active += rho[i]*rho[j];
+  }
+  return std::min(1.,active);
+}
 
 // Shift every molecule into the primary box, by the image of its reference atom.
 __global__ void molecule_shift_kernel(int n, const float4* __restrict__ pos, const int* __restrict__ ref, Box box,
@@ -328,7 +365,8 @@ std::vector<int> molecule_reference_atoms(const Topology& top) {
 Simulation::Simulation(const EngineInput& in) : cfg_(in.cfg) {
   if (cfg_.compactlj < 0) cfg_.compactlj = cfg_.fastmode;
   // The defaults are ants_swarm's: BCC Coulomb cutoff by the force budget with the composed near split, ACEMD 2's LJ
-  // switch, no LJ ramp (bccratio < 0: the budget where its model applies, else the fixed ratio, see setup below)
+  // switch (with a model-screened C2 variant for ordinary LJ), no fastmode ramp (bccratio < 0: the budget
+  // where its model applies, else the fixed ratio, see setup below)
   log_printf("# Mode: LJ ramp %s, LJ switch %s, BCC Coulomb cutoff %s\n", cfg_.compactlj ? "on (fastmode)" : "off",
              cfg_.openmmswitch ? "OpenMM's" : "ACEMD 2's",
              cfg_.bccratio > 0 ? "fixed (bcc_ratio)" : cfg_.bccratio == 0 ? "by force budget" : "automatic");
@@ -646,12 +684,13 @@ Simulation::Simulation(const EngineInput& in) : cfg_(in.cfg) {
   // switch, its short Coulomb list leaked energy (CHARMM dhfr, 12 A / 10 A switch, 0.5 fs: +1.7 K/ns NVE drift, against
   // +0.03 with the prolate mesh and -0.07 with OpenMM-style PME), so longer cutoffs use the prolate mesh.
   constexpr double kBccMaxCutoff = 9.0;
+  double rigidWaterChargeFraction = 0.;
   if (esp) {
     const char* cutoffOverride = std::getenv("ACEMD_ELECTRO_CUTOFF");
     const double electroCut = cutoffOverride ? std::stod(cutoffOverride) : cfg_.cutoff;
     if (!(electroCut > 0.0 && electroCut <= cfg_.cutoff)) fail("electrostatic cutoff must be in (0, cutoff]");
-    // BCC: two 32^3 cosets whose near split and influence are fitted at setup for this box and the topology's rigid
-    // water (bcc_ortho.cpp, from ants_swarm; no coordinates or forces enter). Automatic: the shortest Coulomb cutoff,
+    // BCC: two cosets whose near split and influence are fitted at setup for this box and the topology's rigid
+    // water (bcc_ortho.cpp, from ants_swarm; no coordinates or forces enter). Start at 32^3 with the shortest cutoff,
     // from 2.42 x the coarsest grid spacing up in two 10% steps, whose model force RMS is within 0.009 kcal/mol/A, for
     // water-rich boxes of moderate aspect only. LJ-PME (one cutoff) and bccratio > 0 fit a fixed cutoff. Else ESP.
     const auto [lo, hi] = std::minmax_element(boxDims_.begin(), boxDims_.end());
@@ -668,6 +707,7 @@ Simulation::Simulation(const EngineInput& in) : cfg_(in.cfg) {
         hh += qw * std::sqrt(g.d2[2]);
       }
       const double w = q2 > 0 ? std::min(1., qw2 / q2) : 0.;
+      rigidWaterChargeFraction = w;
       const double roh = qw2 > 0 ? oh / qw2 : .9572, rhh = qw2 > 0 ? hh / qw2 : 1.5139006545273224;
       // composed near split (with the force budget, or fastmode) only where the measured kernels use it (switched LJ,
       // packable types); an explicit bccratio without fastmode keeps the unrestricted fit
@@ -701,6 +741,48 @@ Simulation::Simulation(const EngineInput& in) : cfg_(in.cfg) {
           esp_ = make_bcc_ortho(boxDims_, rc, w, 1, w, roh, rhh, 0.);
           log_printf("# BCC selection: outside the force-budget model, fixed cutoff %.4f A\n", rc);
         }
+      }
+      // Refine the lattice rather than expand the near list, but keep the same
+      // P4 window and analytic error model. Stay in the calibrated spacing and
+      // water domain, and use no more model error than the existing split.
+      const bool defaultMesh = !std::getenv("ACEMD_BCC_LEGACY_GRID") &&
+                               !std::getenv("ACEMD_BCC_HMAX") &&
+                               !std::getenv("ACEMD_BCC_MINRATIO") && !std::getenv("ACEMD_BCC_COMPOSED_NEAR");
+      const double skin=cfg_.pairlistdist-cfg_.cutoff;
+      if (defaultMesh && esp_.bcc && cfg_.bccratio<0 && !cfg_.ljpme && !cfg_.barostat && !box_.tri &&
+          !cfg_.deterministic && !cfg_.fastmode && !cfg_.compactlj && !cfg_.openmmswitch && cfg_.minimize==0 &&
+          !top_.charmm && top_.vsites.empty() && !gbParams_ && nRestraints_==0 && nRepulsions_==0 &&
+          (cfg_.timestep==2. || cfg_.timestep==4.) && cfg_.switching && cfg_.cutoff==kLJOriginalCut &&
+          cfg_.switchdist==kLJOriginalSwitch && skin==1.5 && top_.nLjTypes<=32 &&
+          hmax<=1.45*hmin && w>=.80 && q2>0.) {
+        const double qScale=kCoulomb*q2/std::sqrt(n_);
+        const double rmsBudget=std::min(.009, qScale*esp_.bccPairForceRms);
+        const double volume=boxDims_[0]*boxDims_[1]*boxDims_[2];
+        const double fLJ=bcc_lj_pair_fraction(top_);
+        const auto work = [&](const EspSplit& split) {
+          return bcc_work(split,n_,volume,fLJ,cfg_.cutoff,skin,!split.bccNearSquare.empty());
+        };
+        double best=.92*work(esp_);
+        const double baseCut=esp_.rc;
+        for (int N : {40,48}) {
+          // Use the same geometry range as stock. A support of 2.52 cells is
+          // close to the window's design value (2.4) while reducing aliasing.
+          const double rc=2.52 * *hi/N;
+          if (*lo/N<1.75 || *hi/N>2.9 || !(rc<baseCut)) continue;
+          EspSplit model;
+          model.bccN=N;model.rc=rc;
+          // Optimistic cost bound: no point fitting if even the cheaper form
+          // of the direct kernel cannot win.
+          if (bcc_work(model,n_,volume,fLJ,cfg_.cutoff,skin,true)>=best) continue;
+          auto trial=make_bcc_ortho(boxDims_,rc,w,1,w,roh,rhh,squareBudget,N);
+          const double rms=qScale*trial.bccPairForceRms, cost=work(trial);
+          if (!(rms<=rmsBudget && cost<best)) continue;
+          best=cost;
+          esp_=std::move(trial);
+        }
+        if (esp_.bccN!=32)
+          log_printf("# Refined BCC lattice: model force RMS %.6g kcal/mol/A (budget %.6g); cost %.3g equivalent list slots\n",
+                     qScale*esp_.bccPairForceRms,rmsBudget,best);
       }
     }
     if (!esp_.bcc) {
@@ -759,6 +841,38 @@ Simulation::Simulation(const EngineInput& in) : cfg_(in.cfg) {
       log_printf("# Moment-preserving ordinary LJ switch %.3f–%.3f A, list %.3f A (compactlj off disables)\n",
                   np.switchdist, np.cutoff, np.pairlist);
   }
+  // Shorten only ordinary LJ in the validated, water-rich BCC path. Do not
+  // modify either explicit switch choice or the legacy fastmode approximation.
+  if (!cfg_.fastmode && !cfg_.compactlj && !cfg_.openmmswitch && cfg_.switching &&
+      cfg_.cutoff == kLJOriginalCut && cfg_.switchdist == kLJOriginalSwitch &&
+      esp_.bcc && !smallBox_ && !box_.tri && cfg_.bccratio <= 0. && rigidWaterChargeFraction >= .80 &&
+      !cfg_.ljpme && !cfg_.barostat && !cfg_.deterministic && !in.cfg.minimize && !gbParams_ &&
+      !top_.charmm && top_.vsites.empty() && nRestraints_ == 0 && nRepulsions_ == 0 && top_.nLjTypes <= 32 &&
+      (cfg_.timestep == 2. || cfg_.timestep == 4.) && !std::getenv("ACEMD_NO_C2_LJ")) {
+    // Propose moving the outer support in by 40% of the original switching
+    // width. Start just below the original switch to spread the change in
+    // force over the band, rather than concentrate it at the old cutoff.
+    const float width = np.cutoff - np.switchdist;
+    const float a = np.switchdist - width / 30.f, b = np.cutoff - .40f * width;
+    if (b > float(esp_.rc)) {
+      const auto fit = fit_c2_lj(top_, boxDims_, a, b, np.switchdist, np.cutoff);
+      constexpr double c2ForceBudget = .0072;  // kcal/mol/A (80% of the BCC model budget)
+      if (fit.rms <= c2ForceBudget) {
+        // Keep skin, cell geometry, exclusions, 1-4 pairs and tail coefficient.
+        np.minCellEdge = .5f * np.pairlist;
+        np.corrCutoff = np.cutoff;
+        np.corrSwitchdist = np.switchdist;
+        np.pairlist -= np.cutoff - b;
+        np.cutoff = b;
+        np.switchdist = a;
+        np.sharedRamp = 2;
+        np.c2RampC0 = fit.c0;
+        np.c2RampC1 = fit.c1;
+        log_printf("# Model-screened C2 ordinary LJ %.4f..%.4f A, list %.4f A, force RMS %.6g kcal/mol/A\n",
+                   a, b, np.pairlist, fit.rms);
+      }
+    }
+  }
   double ljpmeBeta = 0.0;
   if (cfg_.ljpme) {
     ljpmeBeta = dispersion_beta(cfg_.cutoff, cfg_.ljpmetolerance);
@@ -780,8 +894,30 @@ Simulation::Simulation(const EngineInput& in) : cfg_(in.cfg) {
   for (size_t c = 0; c < cs.clusters.size(); ++c)
     if (cs.clusters[c].isWater)
       for (int k = 0; k < 3; ++k) rigidBody[cs.clusters[c].atom[k]] = (int)c;
+  // The extra role-list policy is only exercised on ordinary constrained, fixed-box BCC MD.
+  // Leave all legacy/experimental inputs on their existing policy.
+  np.modelRole3 = cfg_.cutoff == kLJOriginalCut && cfg_.switchdist == kLJOriginalSwitch &&
+                  cfg_.pairlistdist == cfg_.cutoff + 1.5 && cfg_.bccratio < 0 &&
+                  (cfg_.timestep == 2. || cfg_.timestep == 4.) && constraints_ && !fromCheckpoint &&
+                  !cfg_.barostat && !cfg_.minimize && !cfg_.deterministic && !cfg_.ljpme &&
+                  !cfg_.fastmode && !cfg_.compactlj && !cfg_.openmmswitch && !top_.charmm &&
+                  top_.vsites.empty() && !gb_ && !nRestraints_ && !nRepulsions_;
+  // Keep untested integration and nonbonded modes on their original force path.
+  np.splitCorrections = !cfg_.deterministic && !cfg_.fastmode && !cfg_.barostat && !cfg_.ljpme &&
+                        !top_.charmm && !forceExt_.size() && !resumedFromCheckpoint_ && !nonperiodic_ &&
+                        !box_.tri && cfg_.minimize == 0 && constraints_ &&
+                        (cfg_.timestep == 2.0 || cfg_.timestep == 4.0) &&
+                        cfg_.cutoff == kLJOriginalCut && cfg_.switchdist == kLJOriginalSwitch &&
+                        std::getenv("ACEMD_INLINE_CORRECTIONS") == nullptr;
   nonbonded_ = std::make_unique<Nonbonded>(top_, np, box_, rigidBody);
   np_ = np;
+  // Trajectory format does not change the force path: output/energy steps
+  // retain the original kernels, and the XTC/DCD writers are unchanged.
+  if (nonbonded_->has_split_corrections() && !smallBox_ && !gbParams_ && top_.vsites.empty() &&
+      !nRestraints_ && !nRepulsions_) {
+    const auto& active = nonbonded_->active_corrections();
+    bonded_->prepare_tiles(active.data(), int(active.size()));
+  }
   rigidBody_ = rigidBody;
   espRc0_ = esp_.rc;
   designBox_ = boxDims_;
@@ -832,7 +968,14 @@ Simulation::Simulation(const EngineInput& in) : cfg_(in.cfg) {
     std::array<int, 3> K = cfg_.pmegrid;
     for (int d = 0; d < 3; ++d)
       if (K[d] <= 0) K[d] = pme_grid_size(boxDims_[d], cfg_.pmegridspacing);
-    pme_ = std::make_unique<Pme>(top_.charge, K, alpha, boxDims_, esp ? &esp_ : nullptr);
+    // Keep the legacy path for minimization and features not covered by the cell-list MD checks.
+    const bool flexSpread = !cfg_.ljpme && !cfg_.barostat && !cfg_.deterministic && !cfg_.fastmode &&
+                            !top_.charmm && top_.vsites.empty() && cfg_.minimize==0 && cs.nWaters>0 &&
+                            (cfg_.timestep==2.0 || cfg_.timestep==4.0);
+    const bool allowGatherPlan = flexSpread && constraints_ && !box_.tri && !nonperiodic_ &&
+        !fromCheckpoint && !gb_ && !nRestraints_ && !nRepulsions_ && !forceExt_.size() &&
+        cfg_.cutoff == kLJOriginalCut && cfg_.switchdist == kLJOriginalSwitch;
+    pme_ = std::make_unique<Pme>(top_.charge, K, alpha, boxDims_, esp ? &esp_ : nullptr, flexSpread, allowGatherPlan);
   }
   if (cfg_.ljpme) {
     std::vector<float> c(n_);
@@ -936,21 +1079,36 @@ ForceParts Simulation::compute_forces(bool withEnergy, bool sum, bool buildPairs
   }
   if (disp_ && !dispLaunched_) launch_dispersion(withEnergy);  // unless stepBody started it after the drift
   dispLaunched_ = false;
+  // On an ordinary MD step, sparse topology corrections can proceed concurrently with the
+  // pair CTAs as soon as the cell order and zeroed direct-space force buffer are available.
+  // Keep the original ordering/rounding for energies, minimization and deterministic runs.
+  const bool split = !withEnergy && nonbonded_->has_split_corrections();
+  const bool fusedCorr = split && bonded_->fuses_corrections();
+  const bool separateCorr = split && !fusedCorr;
+  if (separateCorr) {
+    if (activeSchedule & 2) CUDA_CHECK(cudaStreamWaitEvent(stream_, nbZeroJoin_, 0));
+    else forceNb_.zero(stream_);
+  }
   // bonded terms on their own stream, concurrent with the pair kernel (only the integrator needs them)
-  if (!(activeSchedule & 4)) {
+  if (!(activeSchedule & 4) || separateCorr) {
     CUDA_CHECK(cudaEventRecord(bondFork_, stream_));
     CUDA_CHECK(cudaStreamWaitEvent(bondStream_, bondFork_, 0));
-    bonded_->compute(pos_.data(), box_, energy_.data(), withEnergy, bondStream_);
-    launch_restraints(withEnergy, bondStream_);
+    if (separateCorr) nonbonded_->split_corrections(pos_.data(), forceNb_.data(), bondStream_);
+    if (!(activeSchedule & 4)) {
+      bonded_->compute(pos_.data(), box_, energy_.data(), withEnergy, bondStream_,
+                       fusedCorr ? nonbonded_->sparse_correction_view() : BccCorrectionsView{});
+      launch_restraints(withEnergy, bondStream_);
+    }
     CUDA_CHECK(cudaEventRecord(bondJoin_, bondStream_));
   }
-  if (activeSchedule & 2) CUDA_CHECK(cudaStreamWaitEvent(stream_, nbZeroJoin_, 0));
-  nonbonded_->compute(pos_.data(), forceNb_.data(), energy_.data(), withEnergy, stream_, buildPairs, activeSchedule & 2);
+  if (!separateCorr && (activeSchedule & 2)) CUDA_CHECK(cudaStreamWaitEvent(stream_, nbZeroJoin_, 0));
+  nonbonded_->compute(pos_.data(), forceNb_.data(), energy_.data(), withEnergy, stream_, buildPairs,
+                      (activeSchedule & 2) || separateCorr, split);
   if (runPme) CUDA_CHECK(cudaStreamWaitEvent(stream_, pmeJoin_, 0));
   CUDA_CHECK(cudaStreamWaitEvent(stream_, bondJoin_, 0));
   if (disp_) CUDA_CHECK(cudaStreamWaitEvent(stream_, dispJoin_, 0));
   ForceParts fp = bonded_->force_parts(forceNb_.data(), runPme ? forcePme_.data() : nullptr,
-                                       force_.data(), nonbonded_->force_slots(), nonbonded_->force_stride());
+                                       force_.data(), nonbonded_->force_slots(), nonbonded_->force_stride(), fusedCorr);
   fp.disp = disp_ ? forceDisp_.data() : nullptr;
   fp.ext = forceExt_.size() ? forceExt_.data() : nullptr;
   if (vsiteAtom_.size()) {  // spread the sites' forces to their parents (all pieces are complete here)
@@ -1553,7 +1711,9 @@ void Simulation::run() {
   // forces/constraints depend only on relative coordinates, so internal dynamics are unchanged
   // in exact arithmetic. Mesh-phase and floating-point errors are documented in LOG.md.
   const char* preclear = std::getenv("ACEMD_EARLY_FORCE_NODES");
-  const int requested = preclear ? std::atoi(preclear) : (esp_.bcc ? 3 : 0);
+  // An owner kernel reads atom-order positions only. If chosen, launch it
+  // as soon as constraints finish, before the cell order needed by pairs.
+  const int requested = preclear ? std::atoi(preclear) : (esp_.bcc ? (bonded_->fuses_corrections() ? 7 : 3) : 0);
   if (requested < 0 || requested > 7) fail("ACEMD_EARLY_FORCE_NODES must be 0..7");
   const int eligible = requested & ((pme_ && pme_->needs_grid_clear()) ? 7 : 6);
   const char* guardedOpt = std::getenv("ACEMD_EARLY_SPREAD");
@@ -1571,6 +1731,13 @@ void Simulation::run() {
     CUDA_CHECK(cudaEventCreateWithFlags(&gridZeroJoin_, cudaEventDisableTiming));
     CUDA_CHECK(cudaEventCreateWithFlags(&lateMeshJoin_, cudaEventDisableTiming));
   }
+  // The specialization uses the same M-SHAKE and Langevin random stream, but
+  // folds out code for mixed precision, SETTLE and the unthermostatted integrator.
+  // Keep untested pathways on the generic drift.
+  const bool specializeMiddle = esp_.bcc && !box_.tri && !nonbonded_->small() && !cfg_.barostat &&
+      !cfg_.deterministic && !cfg_.ljpme && !cfg_.fastmode && !cfg_.minimize && !disp_ &&
+      !gb_ && !restraints_ && !nRepulsions_ && !forceExt_.size() && !vsiteAtom_.size() && !top_.charmm && !resumedFromCheckpoint_ &&
+      (cfg_.timestep == 2.0 || cfg_.timestep == 4.0) && std::abs(cfg_.cutoff - kLJOriginalCut) < 1e-8;
   auto stepBody = [&](long step, bool energyStep, bool wrapStep, bool exactVel) {
     int* const rebuildFlag = nonbonded_->rebuild_flag();  // the current Nonbonded's (the barostat may replace it)
     // Force/mesh scratch from the preceding step is now dead; clear it on
@@ -1593,7 +1760,7 @@ void Simulation::run() {
     // 1. kick + drift, constrain positions
     if (constraints_ && (pos_lo() || !std::getenv("ACEMD_UNFUSED_DRIFT"))) {
       constraints_->kick_drift(pos_.data(), pos_lo(), vel_.data(), force_.data(), integrator_->step_data(), stream_, rebuildFlag,
-                               integrator_->middle_params());
+                               integrator_->middle_params(), specializeMiddle);
     } else {
       integrator_->kick_drift(pos_.data(), posOld_.data(), vel_.data(), force_.data(), stream_, rebuildFlag, pos_lo());
       if (constraints_) constraints_->positions(pos_.data(), posOld_.data(), vel_.data(), stream_);
@@ -1608,7 +1775,8 @@ void Simulation::run() {
     if (active & 4) {
       CUDA_CHECK(cudaEventRecord(bondFork_, stream_));
       CUDA_CHECK(cudaStreamWaitEvent(bondStream_, bondFork_, 0));
-      bonded_->compute(pos_.data(), box_, energy_.data(), false, bondStream_);
+      bonded_->compute(pos_.data(), box_, energy_.data(), false, bondStream_,
+                       bonded_->fuses_corrections() ? nonbonded_->sparse_correction_view() : BccCorrectionsView{});
       launch_restraints(false, bondStream_);
       CUDA_CHECK(cudaEventRecord(bondJoin_, bondStream_));
     }

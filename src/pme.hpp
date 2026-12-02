@@ -23,11 +23,15 @@ int pme_grid_size(double length, double spacing);
 //  5. reciprocal-space kernel: one block per (k1,k2), one thread per k3, separable
 //     exponential and B-spline modulus tables (NAMD PmeKSpace)
 //  6. complex-to-real FFT, then per-atom force interpolation
+struct BccGatherPlan {
+  int cell[12];
+  int raw[2][3],wrapped[2][3];
+};
 class Pme {
  public:
   // esp: use the ESP (prolate) split's mesh kernel and self energy instead of the Gaussian ones
   Pme(const std::vector<double>& charge, std::array<int, 3> grid, double alpha, const std::array<double, 3>& box,
-      const EspSplit* esp = nullptr);
+      const EspSplit* esp = nullptr, bool flexSpread = false, bool allowGatherPlan = false);
   ~Pme();
   Pme(const Pme&) = delete;
   Pme& operator=(const Pme&) = delete;
@@ -76,6 +80,16 @@ class Pme {
   int bccFFT_ = 0, bccSpread_ = 2, bccGather_ = 3;
   int bccGatherBox_ = 0;
   bool bccGatherProbe_ = false;
+  bool flexSpread_ = false;
+  bool gatherPlanEnabled_ = false;
+  DeviceBuffer<BccGatherPlan> gatherPlan_;
+  int3 gatherPlanCells_{};
+  float3 gatherPlanMargin_{};
+  int gatherPlanKey_ = 0;
+
+  template<int N,int T,int BX,int BY,int TX,int TY,bool Paired>
+  bool planned_gather(int key, CellView cv, float3 gs, float3 margin, const float* q,
+                      float scal, float3* force, bool withEnergy,cudaStream_t s);
   int espP_ = 0;            // ESP prolate mesh window of P points (0 = B-splines)
   int espTile_ = 0;         // edge of the spreading tile
   int espBrick_ = 2;        // cells per spreading block edge (ACEMD_ESP_BRICK)
@@ -96,6 +110,7 @@ class Pme {
   DeviceBuffer<float2> bccPackedGreenD_;
   DeviceBuffer<float> qarr_;         // K1 * K2 * dim3 (padded, in-place FFT)
   DeviceBuffer<float2> packedScratch_, packedRoots_;
+  DeviceBuffer<int4> packedTasks_;
   DeviceBuffer<float> bm_;           // B-spline moduli 1/|b|^2: K1 + K2 + K3
   DeviceBuffer<float> exp_;          // exp(-(pi m / beta)^2) per dimension: (K1/2+1) + (K2/2+1) + (K3/2+1)
   cufftHandle fwd_ = 0, bwd_ = 0;

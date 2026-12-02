@@ -41,7 +41,7 @@ class Constraints {
   // middle.on: LangevinMiddle kick + drift (the step counter is then advanced by Integrator::middle_finish)
   // posLo: mixed-precision low words of the positions (nullptr in single precision).
   void kick_drift(float4* pos, float4* posLo, float4* vel, const float4* force, unsigned long long* step, cudaStream_t s,
-                  int* resetFlag = nullptr, const MiddleParams& middle = MiddleParams{});
+                  int* resetFlag = nullptr, const MiddleParams& middle = MiddleParams{}, bool specializeMiddle = false);
   // Velocities: remove the components along the constrained bonds.
   void velocities(const float4* pos, float4* vel, cudaStream_t s);
   // Number of clusters that failed to converge since the last call. Synchronises `s`.

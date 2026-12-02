@@ -23,6 +23,18 @@ struct Role3List {
   float2 support;        // Q/LJ
 };
 
+// All pointers are in original atom order and immutable during fixed-box NVT/NVE.
+struct BccCorrectionCoeffs {
+  float ec2, corrRc2, corrSw2, corrIds;
+  int switching, swPoly;
+  float espA[kEspSplitDegree+1], espDA[kEspSplitDegree];
+};
+struct BccCorrectionsView {
+  const int *start, *end, *atom;
+  const float4* param;
+  BccCorrectionCoeffs coeff;
+};
+
 struct NonbondedParams {
   float cutoff;      // A
   float pairlist;    // A, >= cutoff (ACEMD "pairlistdist" / gridcellcutoff)
@@ -34,11 +46,14 @@ struct NonbondedParams {
   float corrCutoff = 0.f;    // 0 uses the normal cutoff and switch (legacy)
   float corrSwitchdist = 0.f;
   const EspSplit* esp = nullptr;  // ESP (prolate) split instead of the Gaussian Ewald split
-  bool sharedRamp = false;
+  int sharedRamp = 0;  // 1: legacy fastmode ramp; 2: fitted C2 force switch
   float sharedAlpha = 0.f;
+  double c2RampC0 = 0., c2RampC1 = 0.;
   float ljpmeBeta = 0.f;     // > 0: LJ-PME direct space (geometric dispersion correction; LJ not switched)
   float rfDielectric = 0.f;  // > 0 with alpha == 0: OpenMM's reaction field (CutoffPeriodic) instead of plain truncation
+  bool splitCorrections = false;  // permit a sparse correction-list kernel on force-only steps
   bool allPairs = false;     // non-periodic system: all-pairs kernel regardless of the box
+  bool modelRole3 = false;   // allow the geometric list-work model on the tested dynamics path
 };
 
 // ACEMD 2's nonbonded method (force/gridcell, ntnbrlist, nonbonded_nt_*):
@@ -104,7 +119,16 @@ class Nonbonded {
     return !box.tri && box.L.x < 5000.f && box.L.x / e >= 5.f && box.L.y / e >= 5.f && box.L.z / e >= 5.f;  // triclinic: all pairs
   }
   const int* force_slots() const { return cellSlot_.data(); }
-  void compute(const float4* pos, float3* force, double* energy, bool withEnergy, cudaStream_t s, bool needsLists = false, bool bufferCleared = false);
+  void compute(const float4* pos, float3* force, double* energy, bool withEnergy, cudaStream_t s, bool needsLists = false, bool bufferCleared = false,
+               bool splitCorrections = false);
+  // Force-only BCC optimization: evaluate sparse original-atom corrections off the pair CTA path.
+  // Call after the cell order and force clear; accumulates into the same array as compute().
+  bool has_split_corrections() const { return corrActive_.size() != 0; }
+  void split_corrections(const float4* pos, float3* force, cudaStream_t s);
+  const DeviceBuffer<int>& active_corrections() const { return corrActive_; }
+  BccCorrectionsView sparse_correction_view() const {
+    return {corrStart_.data(), corrRigid_.data(), corrAtom_.data(), corrParam_.data(), corrCoeff_};
+  }
   long builds() const { return builds_; }
   // Barostat box change; false if the cell grid no longer fits (the caller rebuilds this object).
   bool set_box(const Box& box, const EspSplit* esp, cudaStream_t s);
@@ -127,12 +151,14 @@ class Nonbonded {
   DeviceBuffer<int> cellOrder_;
   bool cellMorton_ = true;  // order atoms in a cell along a Morton curve (ACEMD_CELL_ORDER=index: by atom index)
   NonbondedParams p_;
+  BccCorrectionCoeffs corrCoeff_{};
   Box box_;
   int nTypes_;
   float electroCut_ = 0.f;
   unsigned ljRows_ = ~0u;
   int roleSort_ = 0;
   bool shortCoulomb_ = false;
+  bool c2VEval_ = false;  // certified v-basis C2 force; cached split-correction route only
   bool useTriangle_[2]{};  // separate and fused list phases
   int3 ncell_;
   int nCells_;
@@ -147,6 +173,7 @@ class Nonbonded {
   // Per-atom correction list (both directions): excluded pairs and 1-4 pairs
   DeviceBuffer<int> corrStart_, corrAtom_;
   DeviceBuffer<int> corrRigid_;     // per atom: start of its intra-rigid-body entries (energy only)
+  DeviceBuffer<int> corrActive_;  // original atom indices with at least one non-rigid correction
   DeviceBuffer<float4> corrParam_;  // qq (scaled), 1/scee (0 for exclusions), A14, B14
 
   // Cells
@@ -155,6 +182,7 @@ class Nonbonded {
   float maxDisplacement_{};        // bound for any atom, including mesh brick guards
   float3 listR2_{};                // inactive/inactive, mixed, active/active squared list limits
   bool roleTravel_ = false;
+  bool modelRole3_ = false;   // the extended list policy does not change the Coulomb polynomial
   float3 roleSafe2_{}, roleClip_{}, roleAhead_{};
   Role3List role3_{};
   DeviceBuffer<float4> cellAnchor_;  // wrapped reference geometry, never used for forces

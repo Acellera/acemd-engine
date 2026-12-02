@@ -59,7 +59,7 @@ cmake --build build --parallel 8                      # incremental rebuild
 python tools/check.py --quick                         # every check on TYK2, about 4 minutes
 python tools/check.py --systems apoa1,dhfr_ortho      # any of dhfr, dhfr_ortho, tyk2, bace, apoa1
 python tests/test_force_accuracy.py                   # step-0 force error only, all five systems
-c++ -std=c++17 -O3 -Isrc tests/test_bcc_ortho.cpp src/{prolate,bcc_ortho}.cpp -o /tmp/t && /tmp/t   # mesh design, no GPU
+c++ -std=c++17 -O3 -Isrc tests/test_bcc_ortho.cpp src/{prolate,bcc_ortho,log}.cpp -o /tmp/t && /tmp/t   # mesh design, no GPU
 ```
 
 ## How it fits together
@@ -80,16 +80,82 @@ c++ -std=c++17 -O3 -Isrc tests/test_bcc_ortho.cpp src/{prolate,bcc_ortho}.cpp -o
 - Meshes: BCC two-coset Ewald (`pme.cu`; near split and influence fitted per box and per the topology's rigid
   water at setup by `bcc_ortho.cpp`; automatic for cutoffs up to 9 A, Coulomb cutoff from 2.42 x the coarsest spacing
   up to a model force budget in water-rich boxes with grid spacing 1.75-2.9 A, else 0.070 x the longest edge for
-  edges up to 113 A; LJ-PME's dispersion on the same mesh by `bcc_design.cpp`), prolate ESP (`pme.cu` +
+  edges up to 113 A; see [BCC refinement](BCC_REFINEMENT.md) for the optional finer automatic grids; LJ-PME's dispersion on the same mesh by `bcc_design.cpp`), prolate ESP (`pme.cu` +
   `prolate.cpp`), B-spline PME (`disp_pme.cu`, also for triclinic and small boxes). Nonbonded: NT cell lists with
   fused list rebuilds, LJ-role travel classes, Coulomb-only rows and a triangular LJ table (`nonbonded.cu`),
   all-pairs kernel for small, triclinic and non-periodic systems.
 - Precision: positions are float (+ float low words in mixed precision), forces float, energies double.
 - The defaults: force-budget BCC cutoff with the composed near split, CHARMM's LJ switching function
-  (`ACEMD_OPENMM_SWITCH=1`: OpenMM's), no LJ ramp, M-SHAKE water. `fastmode` (a run setting, off by default) adds
+  (`ACEMD_OPENMM_SWITCH=1`: OpenMM's), and M-SHAKE water. The ordinary LJ pairs can use the compact C2
+  switch described below. `fastmode` (a run setting, off by default) adds
   the approximations that failed a test at the time: the LJ ramp and the 7.5 A prolate direct space.
 - The library and its C functions keep the prefix `acemd5` (`libacemd5.so`, `acemd5_create`, ...): ACEMD 5 loads this
   library unchanged.
+
+### Owner tiles for bonded forces and topology corrections
+
+On eligible fixed-box, orthorhombic BCC runs, one CUDA block can own the bonded and sparse non-rigid correction
+forces for each 64-atom tile in original topology order. Bonded geometry is evaluated in each tile that needs it,
+but each result is written only by the block that owns the destination atom. The correction force keeps the
+original exclusion and 1–4 interaction, cutoff, and switch. Neither part needs the cell list, so the block can
+start after constrained drift and coordinate wrapping while cells and the mesh are updated. The energy-observation
+path still uses the separate force groups. Combined forces are used only in the force-only path.
+
+This path requires the sparse correction route and Ada hardware, enough topology-active blocks to cover all SMs,
+and at most two geometry evaluations per bonded term on average. Set `ACEMD_BONDED_OWNER=0` to keep the
+standalone sparse correction kernel, or `=1` to use shared floating-point atomics. The default `=2` uses two
+bounded 32-bit shared integer sums with units of 2^-12 and 2^-24. The setup checks the number of bonded terms
+that can write to any one atom, and force vectors large enough to threaten the bound fall back to floating point.
+The correction sums remain floating point. The tile path does not change the coordinate or energy writers.
+
+The Ada setup first tries 64 destinations per block with four term-evaluation warps. If the populated ranges
+cannot fill an SM wave, or term duplication exceeds twice the original list, setup may try 32 destinations
+with four warps, then 16 with two warps. Each fallback must satisfy the same work and wave limits and the
+bounded fixed-point force budget. The 32-atom path shares the original `float4` positions, with 8-bit local atom
+IDs. The 16-atom path shares wrapped edge displacements and squared norms, with a direction bit for the
+reverse displacement. Both cache at most 128 entries per block and recompute the same bonded force laws.
+If no complete plan fits, the non-owner path is used. `ACEMD_BONDED_OWNER=0` disables ownership;
+`ACEMD_BONDED_OWNER=1` keeps only the 64-atom floating-point owner path.
+
+### Compact C2 switch for ordinary Lennard-Jones pairs
+
+On the validated 7.5–9 Å switching path (orthorhombic BCC PME with at least 80% of the sum of squared charges in
+neutral rigid three-site waters), the engine may shorten the ordinary LJ support, currently to 8.4 Å. It leaves
+established fastmode and explicit OpenMM switching unchanged. This optimization does not apply to CHARMM,
+barostats, virtual sites, LJ-PME, or other untested force paths. Use `ACEMD_NO_C2_LJ=1` to disable it.
+
+With original switch width `w`, the candidate switch begins `w/30` before the original onset and ends `0.4w`
+before the original cutoff. Let `u` be the fractional distance through this new band in inverse squared distance,
+clipped to [0, 1]. The bare LJ force is multiplied by `(1-u)^2 * (1+2u+u^2*(c0+c1*u))`. The two coefficients are
+fitted to minimize the isotropic LJ force RMS increment relative to OpenMM's quintic switch, using the System's
+LJ pair-type counts, LJ coefficients and box volume. The fit preserves the homogeneous-mixture energy moment
+for non-excluded pairs. The potential is an analytic primitive of the force (zero at the outer cutoff) and is
+C2 at the band's ends. The original long-range correction and the cutoff and switch on excluded and scaled
+1–4 pairs are unchanged. The engine uses the candidate only if its estimated RMS increment is at most
+0.0072 kcal/mol/Å and its cutoff is outside the Coulomb cutoff. This spatial model is a screening estimate, not
+an error bound for arbitrary positions.
+
+### Shared J anchors during fused pair-list rebuilds
+
+The fused tensor rebuild can pack each J anchor once for all two to four I-set warps in the cell block.
+After the I fragments are in registers, reuse the original builder scratch for the packed J fragments;
+the square LJ table temporarily holds each J entry's rank, stencil slot, force-stage index and type.
+The usual barrier separates that metadata from LJ-table initialization. The cache requires short-range
+Coulomb, compact C2 LJ, the three-role traversal with Coulomb-only rows, and standalone or owner-tiled
+corrections. It falls back to the original builder for unused, oversized or out-of-domain tiles and on
+other force paths. The packed list format, arithmetic and cutoff predicates are unchanged.
+Set `ACEMD_NO_J_ANCHOR_CACHE=1` to disable the cache for comparison.
+
+### C2 force in the complementary coordinate
+
+The cached fused tensor force-only path can compute `v = 1-u` directly with a saturated FMA.
+It uses the same cubic in the `v` basis and combines `r^-8 * v^2` as `(r^-4 * v)^2`.
+Setup bounds the change from the real normalized radial multiplier from coefficient conversion
+and binary32 evaluation at a common inverse squared distance. It checks normalization at `v=1`
+and positivity of the rounded cubic. The optimization is used only when the bound is below `5e-5`;
+otherwise the original evaluation is used. This is an arithmetic bound, not a bound on total force
+error. Cutoff tests, the C2 fit and the analytic energy primitive are unchanged. Other force paths
+also keep the original evaluation. Set `ACEMD_NO_C2_V_EVAL=1` to disable it for comparison.
 
 ## Pitfalls already found (keep them fixed)
 
@@ -111,6 +177,14 @@ c++ -std=c++17 -O3 -Isrc tests/test_bcc_ortho.cpp src/{prolate,bcc_ortho}.cpp -o
 
 ## Open work
 
+**Cached SI4 gather on Ada.** The exact-moment BCC force-only gather can use a small device-built launch plan
+for the existing fixed-box cell bricks. Only cell IDs and the exact FP32 raw/wrapped mesh origins are cached;
+cell occupancy, positions and atom IDs are always current. Threads preload the unchanged lattice tile with
+8-byte asynchronous copies of aligned z pairs. The tile includes optional padding to align the origin,
+then producers wait and synchronize the CTA once before interpolation. The stencil,
+weights, accumulation order, and force layout are unchanged. Force-and-energy gathers, unsupported modes and
+geometries, and non-Ada devices keep the existing kernel. Set `ACEMD_NO_GATHER_PLAN=1` for comparison.
+
 **Features without a test here.** The checks cover AMBER force fields with three-site water in rectangular boxes of
 62 to 109 A, PME with a 9 A cutoff, Langevin NVT and NVE at 4 and 2 fs, in mixed and single precision. The engine
 also implements what follows, and nothing in this repository would notice if a change broke it. A pull request that
@@ -128,5 +202,5 @@ speed, and until a feature has a test, leave its code path as it is:
 - flexible molecules (no constraints) and time steps other than 2 and 4 fs;
 - restart from `restart.chk`, the XTC writer, the deterministic mode, `fastmode`, LJ-PME.
 
-**Open problems.** The cause of ApoA1's energy drift at 4 fs; why ApoA1 gains less over OpenMM than the proteins do; two-mesh grids
-larger than 32^3 for larger boxes; the prolate mesh for boxes the two meshes do not cover; the thermostatted step.
+**Open problems.** The cause of ApoA1's energy drift at 4 fs; why ApoA1 gains less over OpenMM than the proteins do; two-mesh grids beyond the current spacing domain;
+the prolate mesh for boxes the two meshes do not cover; the thermostatted step.
