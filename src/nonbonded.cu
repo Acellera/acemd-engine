@@ -2000,7 +2000,7 @@ void Nonbonded::update_order(const float4* pos, bool force, cudaStream_t s, bool
   // rehash + bpairs: each kernel returns at once unless the rebuild flag is set (a conditional
   // graph node and grid-stride loops for them were measured slower than these early-exit launches)
   const float3 invEdge = make_float3(ncell_.x / box_.L.x, ncell_.y / box_.L.y, ncell_.z / box_.L.z);
-  // Startup, minimization and coordinate wraps always use full stock rehash.
+  // Forced rebuilds use the full stock rehash.
   const int mode = force ? 0 : refillMode_;
   auto hash = roleTravel_ ? (mode == 1 ? hash_kernel<1,true> : mode == 2 ? hash_kernel<2,true> : hash_kernel<0,true>) :
                                   (mode == 1 ? hash_kernel<1> : mode == 2 ? hash_kernel<2> : hash_kernel<0>);
