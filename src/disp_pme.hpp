@@ -34,6 +34,9 @@ class DispPme {
 
   // pos: atom positions (prmtop order); force: 3 x n floats (overwritten); energy: += E_rec when withEnergy
   void compute(const CellView& cv, const float4* pos, float3* force, double* energy, bool withEnergy, cudaStream_t s);
+  void spread_and_kspace(const CellView& cv, const float4* pos, double* energy, bool withEnergy, cudaStream_t s);
+  void gather(const CellView& cv, const float4* pos, float3* force, cudaStream_t s);
+  bool uses_live_gather(const CellView& cv) const { return nActive_ > 0 && cv.nSlots > 0; }
   double constant_energy() const { return selfEnergy_; }
   const std::array<int, 3>& grid() const { return K_; }
 

@@ -207,23 +207,23 @@ __global__ void disp_spread_planes5(int size, const int* __restrict__ active, co
 }
 
 // Contract the mesh along z, then y, then x.
-template <int P>
-__global__ void disp_gather_kernel(int size, const int* __restrict__ active, const float4* __restrict__ pos,
-                                 const float* __restrict__ coeff, float3 invL, float3 r, int3 K,
-                                 const float* __restrict__ phi, float* __restrict__ force, int n) {
-  const int tid = blockIdx.x * blockDim.x + threadIdx.x;
-  if (tid >= size) return;
-  const int a = active[tid];
-  const float c = coeff[a];
+template <int P, bool HoistY>
+__device__ __forceinline__ void disp_gather_atom(int a, float4 pos, float c, float3 invL, float3 r, int3 K,
+                                                const float* phi, float* force, int n) {
   int b[3];
   float f[3], tx[P], ty[P], tz[P], dx[P], dy[P], dz[P];
-  frac(pos[a], invL, r, K, b, f);
+  frac(pos, invL, r, K, b, f);
   spline_values<P, true>(f[0], tx, dx);
   spline_values<P, true>(f[1], ty, dy);
   spline_values<P, true>(f[2], tz, dz);
   int z[P];
 #pragma unroll
   for (int k = 0; k < P; ++k) z[k] = wrap_mesh_index(b[2] + k, K.z);
+  size_t y[P];
+  if constexpr (HoistY) {
+#pragma unroll
+    for (int j = 0; j < P; ++j) y[j] = (size_t)wrap_mesh_index(b[1] + j, K.y) * K.z;
+  }
   float fx = 0.f, fy = 0.f, fz = 0.f;
 #pragma unroll
   for (int i = 0; i < P; ++i) {
@@ -231,7 +231,7 @@ __global__ void disp_gather_kernel(int size, const int* __restrict__ active, con
     float sy = 0.f, sdy = 0.f, sydz = 0.f;
 #pragma unroll
     for (int j = 0; j < P; ++j) {
-      const float* row = phi + plane + (size_t)wrap_mesh_index(b[1] + j, K.y) * K.z;
+      const float* row = phi + plane + (HoistY ? y[j] : (size_t)wrap_mesh_index(b[1] + j, K.y) * K.z);
       float sz = 0.f, sdz = 0.f;
 #pragma unroll
       for (int k = 0; k < P; ++k) {
@@ -252,6 +252,36 @@ __global__ void disp_gather_kernel(int size, const int* __restrict__ active, con
   force[a] = -c * gx * invL.x;
   force[n + a] = -c * (gx * r.x + gy * invL.y);
   force[2 * n + a] = -c * (gx * r.y + gy * r.z + gz * invL.z);
+}
+
+template <int P>
+__global__ void disp_gather_kernel(int size, const int* __restrict__ active, const float4* __restrict__ pos,
+                                 const float* __restrict__ coeff, float3 invL, float3 r, int3 K,
+                                 const float* __restrict__ phi, float* __restrict__ force, int n) {
+  const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+  if (tid >= size) return;
+  const int a = active[tid];
+  const float c = coeff[a];
+  disp_gather_atom<P, false>(a, pos[a], c, invL, r, K, phi, force, n);
+}
+
+constexpr int kGatherThreads = 128;
+constexpr int kGatherLanesPerCell = 64;
+
+template <int P>
+__global__ void disp_gather_cells(int nCells, CellView cv, const float4* __restrict__ pos, const float* __restrict__ coeff,
+                                 float3 invL, float3 r, int3 K, const float* __restrict__ phi,
+                                 float* __restrict__ force, int n) {
+  const int t = blockIdx.x * blockDim.x + threadIdx.x;
+  const int cell = t / kGatherLanesPerCell;
+  if (cell >= nCells) return;
+  const int first = cell * cv.cap, count = cv.count[cell];
+  const int rank = t % kGatherLanesPerCell;
+  if (rank >= count) return;
+  const int a = cv.atom[first + rank];
+  const float c = coeff[a];
+  // The force buffer is zero-initialized. Inactive atoms never contribute.
+  if (c != 0.f) disp_gather_atom<P, true>(a, pos[a], c, invL, r, K, phi, force, n);
 }
 
 // |b(m)|^2 of order-P B-spline interpolation (Essmann et al., eq. 4.4)
@@ -408,12 +438,15 @@ DispPme::~DispPme() {
 
 void DispPme::compute(const CellView& cv, const float4* pos, float3* force, double* energy, bool withEnergy,
                       cudaStream_t s) {
+  spread_and_kspace(cv, pos, energy, withEnergy, s);
+  gather(cv, pos, force, s);
+}
+
+void DispPme::spread_and_kspace(const CellView& cv, const float4* pos, double* energy, bool withEnergy,
+                               cudaStream_t s) {
+  if (!nActive_) return;
   const int3 K = make_int3(K_[0], K_[1], K_[2]);
   const int nz = K_[2] / 2 + 1, total = K_[0] * K_[1] * nz;
-  if (!nActive_) {
-    CUDA_CHECK(cudaMemsetAsync(force, 0, (size_t)n_ * sizeof(float3), s));
-    return;
-  }
   auto* fixed = gridFixed_.size() ? gridFixed_.data() : nullptr;
   if (!fixed) grid_.zero(s);
   // The mesh is hidden behind the all-pairs kernel on the small-box path.
@@ -438,6 +471,23 @@ void DispPme::compute(const CellView& cv, const float4* pos, float3* force, doub
   CUDA_CHECK_LAUNCH();
   if (cufftExecC2R(bwd_, reinterpret_cast<cufftComplex*>(spectrum_.data()), grid_.data()) != CUFFT_SUCCESS)
     fail("LJ-PME: inverse FFT failed");
+}
+
+void DispPme::gather(const CellView& cv, const float4* pos, float3* force, cudaStream_t s) {
+  if (!nActive_) {
+    CUDA_CHECK(cudaMemsetAsync(force, 0, (size_t)n_ * sizeof(float3), s));
+    return;
+  }
+  const int3 K = make_int3(K_[0], K_[1], K_[2]);
+  if (uses_live_gather(cv)) {
+    auto gather = order_ == 4 ? disp_gather_cells<4> : disp_gather_cells<5>;
+    const int nCells = cv.nSlots / cv.cap;
+    const int blocks = blocks_for((long)nCells * kGatherLanesPerCell, kGatherThreads);
+    gather<<<blocks, kGatherThreads, 0, s>>>(nCells, cv, pos, c_.data(), invL_, rOff_, K, grid_.data(),
+                                           reinterpret_cast<float*>(force), n_);
+    CUDA_CHECK_LAUNCH();
+    return;
+  }
   auto gather = order_ == 4 ? disp_gather_kernel<4> : disp_gather_kernel<5>;
   gather<<<blocks_for(nActive_, 128), 128, 0, s>>>(nActive_, active_.data(), pos, c_.data(), invL_, rOff_, K, grid_.data(),
                                                    reinterpret_cast<float*>(force), n_);

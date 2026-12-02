@@ -875,6 +875,7 @@ Simulation::Simulation(const EngineInput& in) : cfg_(in.cfg) {
     log_printf("# LJ-PME: one cutoff %.4f A for LJ and Coulomb, list %.4f A, dispersion beta %.4f /A\n",
                 cfg_.cutoff, cfg_.pairlistdist, ljpmeBeta);
   }
+  if (disp_) CUDA_CHECK(cudaEventCreateWithFlags(&dispCellsReady_, cudaEventDisableTiming));
   if (cfg_.deterministic) {
     bonded_->set_deterministic(true);
     if (bondedFull_) bondedFull_->set_deterministic(true);
@@ -902,6 +903,7 @@ Simulation::~Simulation() {
   if (bondJoin_) cudaEventDestroy(bondJoin_);
   if (nbZeroJoin_) cudaEventDestroy(nbZeroJoin_);
   if (bondStream_) cudaStreamDestroy(bondStream_);
+  if (dispCellsReady_) cudaEventDestroy(dispCellsReady_);
   if (dispFork_) cudaEventDestroy(dispFork_);
   if (dispJoin_) cudaEventDestroy(dispJoin_);
   if (dispStream_) cudaStreamDestroy(dispStream_);
@@ -942,7 +944,16 @@ ForceParts Simulation::compute_forces(bool withEnergy, bool sum, bool buildPairs
     }
     CUDA_CHECK(cudaEventRecord(pmeJoin_, pmeStream_));
   }
-  if (disp_ && !dispLaunched_) launch_dispersion(withEnergy);  // unless stepBody started it after the drift
+  if (disp_) {
+    const CellView cv = nonbonded_->cells();
+    if (!dispLaunched_) launch_dispersion(withEnergy);
+    else if (disp_->uses_live_gather(cv)) {
+      CUDA_CHECK(cudaEventRecord(dispCellsReady_, stream_));
+      CUDA_CHECK(cudaStreamWaitEvent(dispStream_, dispCellsReady_, 0));
+      disp_->gather(cv, pos_.data(), forceDisp_.data(), dispStream_);
+      CUDA_CHECK(cudaEventRecord(dispJoin_, dispStream_));
+    }
+  }
   dispLaunched_ = false;
   // bonded terms on their own stream, concurrent with the pair kernel (only the integrator needs them)
   if (!(activeSchedule & 4)) {
@@ -1092,12 +1103,16 @@ void Simulation::launch_restraints(bool withEnergy, cudaStream_t s) {
   }
 }
 
-void Simulation::launch_dispersion(bool withEnergy) {
+void Simulation::launch_dispersion(bool withEnergy, bool deferGather) {
   CUDA_CHECK(cudaEventRecord(dispFork_, stream_));
   CUDA_CHECK(cudaStreamWaitEvent(dispStream_, dispFork_, 0));
-  disp_->compute(nonbonded_->cells(), pos_.data(), forceDisp_.data(),
-                 energy_.data() + (disp_->coulomb() ? kERecip : kEVdw), withEnergy, dispStream_);
-  CUDA_CHECK(cudaEventRecord(dispJoin_, dispStream_));
+  const CellView cv = nonbonded_->cells();
+  double* energy = energy_.data() + (disp_->coulomb() ? kERecip : kEVdw);
+  if (deferGather) disp_->spread_and_kspace(cv, pos_.data(), energy, withEnergy, dispStream_);
+  else {
+    disp_->compute(cv, pos_.data(), forceDisp_.data(), energy, withEnergy, dispStream_);
+    CUDA_CHECK(cudaEventRecord(dispJoin_, dispStream_));
+  }
 }
 
 Energies Simulation::download_energies() {
@@ -1609,7 +1624,14 @@ void Simulation::run() {
     update_vsites(stream_);
     // LJ-PME dispersion mesh: it needs only the drifted positions, so start it now (off the critical path).
     // Energy steps start it in compute_forces, after the energy accumulators are cleared.
-    if (disp_ && !energyStep) { launch_dispersion(false); dispLaunched_ = true; }
+    if (disp_ && !energyStep) {
+      const bool defer = disp_->uses_live_gather(nonbonded_->cells());
+      // A wrap changes pos_. Spread and gather must read the same positions.
+      if (!defer || !wrapStep) {
+        launch_dispersion(false, defer);
+        dispLaunched_ = true;
+      }
+    }
     // 2. cells: update, or rehash + bpairs (decided on the device)
     if (wrapStep) wrap_coordinates();
     // Bonded terms only read the constrained physical positions, not cells.
