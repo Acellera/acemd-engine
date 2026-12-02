@@ -230,6 +230,9 @@ void read_config(const Arrays& a, Config& c) {
   else if (mode != "bcc") fail("pmemode must be bcc, prolate or openmm (got '%s')", mode.c_str());
   c.ljpme = a.flag("ljpme", false);
   c.ljpmetolerance = a.num("ljpme_tolerance", c.ljpmetolerance);
+  const auto ljpmeOrder = a.integer("ljpme_order", c.ljpmeorder);
+  if (ljpmeOrder != 4 && ljpmeOrder != 5) fail("ljpme_order must be 4 or 5");
+  c.ljpmeorder = (int)ljpmeOrder;
   c.bccratio = a.num("bcc_ratio", c.bccratio);
   c.fastmode = a.flag("fastmode", false);
   c.openmmswitch = a.flag("openmm_switch", false);

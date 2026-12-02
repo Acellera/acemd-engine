@@ -824,7 +824,11 @@ Simulation::Simulation(const EngineInput& in) : cfg_(in.cfg) {
     const std::array<double, 3> b{boxDims_[0], boxDims_[1], boxDims_[2]};
     std::array<int, 3> grid = openmm_pme_grid(b, alpha, systemPmeTolerance_);
     if (systemPmeGrid_[0] > 0) grid = systemPmeGrid_;
-    disp_ = std::make_unique<DispPme>(c, grid, alpha, b, nullptr, 5, true, boxTilt_);
+    // Fix the mesh order at setup so it can start before the cell update.
+    std::vector<float4> p0;
+    pos_.download(p0, stream_);
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+    disp_ = std::make_unique<DispPme>(c, grid, alpha, b, &p0, 5, true, boxTilt_);
     forceDisp_.resize(n_);
     forceDisp_.zero();
     int low, high;

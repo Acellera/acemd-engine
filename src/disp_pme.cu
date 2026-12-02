@@ -34,6 +34,42 @@ __device__ __forceinline__ void bspline(float w, float* data, float* ddata) {
   data[0] = div * (1.f - w) * data[0];
 }
 
+// Closed forms of the cardinal weights from the same recurrence.
+template <int P, bool Derivative = false>
+__device__ __forceinline__ void spline_values(float x, float* value, float* deriv = nullptr) {
+  const float y = 1.f - x;
+  const float xx = x * x, yy = y * y;
+  if constexpr (P == 4) {
+    value[0] = (1.f / 6) * y * yy;
+    value[1] = (1.f / 6) * (4.f - (6.f - 3.f * x) * xx);
+    value[2] = (1.f / 6) * (4.f - (6.f - 3.f * y) * yy);
+    value[3] = (1.f / 6) * x * xx;
+    if constexpr (Derivative) {
+      const float middle = 0.5f + x * y;
+      deriv[0] = -0.5f * yy;
+      deriv[1] = 0.5f * yy - middle;
+      deriv[2] = middle - 0.5f * xx;
+      deriv[3] = 0.5f * xx;
+    }
+  } else {
+    value[0] = (1.f / 24) * yy * yy;
+    value[1] = (1.f / 24) * (1.f + y * (4.f + y * (6.f + y * (4.f - 4.f * y))));
+    const float xy = x * y;
+    value[2] = (1.f / 24) * (11.f + xy * (12.f + 6.f * xy));
+    value[3] = (1.f / 24) * (1.f + x * (4.f + x * (6.f + x * (4.f - 4.f * x))));
+    value[4] = (1.f / 24) * xx * xx;
+    if constexpr (Derivative) {
+      float lower[4];
+      spline_values<4>(x, lower);
+      deriv[0] = -lower[0];
+      deriv[1] = lower[0] - lower[1];
+      deriv[2] = lower[1] - lower[2];
+      deriv[3] = lower[2] - lower[3];
+      deriv[4] = lower[3];
+    }
+  }
+}
+
 // Fractional coordinates u = x R with OpenMM's reciprocal box R of the reduced triclinic box: diagonal invL and the
 // off-diagonal terms r = (R[1][0], R[2][0], R[2][1]) (zero for orthorhombic boxes).
 __device__ __forceinline__ void frac(const float4 p, float3 invL, float3 r, int3 K, int* base, float* w) {
@@ -48,10 +84,18 @@ __device__ __forceinline__ void frac(const float4 p, float3 invL, float3 r, int3
   }
 }
 
-// One warp per atom with a dispersion coefficient (atoms in a spatial order fixed at setup): the P^3 grid points
-// are shared by the lanes, so a warp's atomic additions go to neighbouring addresses. (A shared-memory tiled
-// spread per cell brick was slower: dense water oxygens contend on the same tile points.)
 template <int P>
+__device__ __forceinline__ float select_weight(const float (&value)[P], int k) {
+  float result = value[0];
+#pragma unroll
+  for (int i = 1; i < P; ++i)
+    if (i == k) result = value[i];
+  return result;
+}
+
+// One warp per active atom. Consecutive lanes cover consecutive points in
+// the stencil, with its grid's contiguous axis varying fastest.
+template <int P, bool Fixed>
 __global__ void disp_spread_kernel(int nActive, const int* __restrict__ active, const float4* __restrict__ pos,
                                    const float* __restrict__ c, float3 invL, float3 r, int3 K, float* grid,
                                    unsigned long long* gridFixed) {
@@ -60,32 +104,44 @@ __global__ void disp_spread_kernel(int nActive, const int* __restrict__ active, 
   const int a = active[w];
   const float ca = c[a];
   int b[3];
-  float f[3], tx[P], ty[P], tz[P], d[P];
+  float f[3], tx[P], ty[P], tz[P];
   frac(pos[a], invL, r, K, b, f);
-  bspline<P>(f[0], tx, d);
-  bspline<P>(f[1], ty, d);
-  bspline<P>(f[2], tz, d);
+  if constexpr (Fixed) {
+    // Preserve the weights before conversion to fixed point.
+    float unused[P];
+    bspline<P>(f[0], tx, unused);
+    bspline<P>(f[1], ty, unused);
+    bspline<P>(f[2], tz, unused);
+  } else {
+    spline_values<P>(f[0], tx);
+    spline_values<P>(f[1], ty);
+    spline_values<P>(f[2], tz);
+  }
   for (int p = lane; p < P * P * P; p += 32) {
-    const int i = p / (P * P), j = (p / P) % P, k = p % P;
-    int xi = b[0] + i; if (xi >= K.x) xi -= K.x;
-    int yj = b[1] + j; if (yj >= K.y) yj -= K.y;
-    int zk = b[2] + k; if (zk >= K.z) zk -= K.z;
-    const size_t g = ((size_t)xi * K.y + yj) * K.z + zk;
-    if (gridFixed) det_add(gridFixed + g, ca * tx[i] * ty[j] * tz[k]);
-    else atomicAdd(grid + g, ca * tx[i] * ty[j] * tz[k]);
+    const int row = p / P;
+    const int i = row / P, j = row % P, k = p % P;
+    int x = b[0] + i, y = b[1] + j, z = b[2] + k;
+    if (x >= K.x) x -= K.x;
+    if (y >= K.y) y -= K.y;
+    if (z >= K.z) z -= K.z;
+    const size_t idx = ((size_t)x * K.y + y) * K.z + z;
+    const float v = ca * select_weight(tx, i) * select_weight(ty, j) * select_weight(tz, k);
+    if constexpr (Fixed) det_add(gridFixed + idx, v);
+    else atomicAdd(grid + idx, v);
   }
 }
 
 // Multiply the spectrum by the influence function; energy = 1/2 sum over all m of G |Q(m)|^2.
+template <bool WithEnergy>
 __global__ void disp_kspace_kernel(int3 K, int nz, const float* __restrict__ G, float2* spec, double* energy) {
   const int idx = blockIdx.x * blockDim.x + threadIdx.x;
   const int total = K.x * K.y * nz;
   double e = 0.0;
   if (idx < total) {
-    const int kz = idx % nz;
     const float g = G[idx];
     float2 v = spec[idx];
-    if (energy) {
+    if constexpr (WithEnergy) {
+      const int kz = idx % nz;
       const double wgt = (kz == 0 || (K.z % 2 == 0 && kz == K.z / 2)) ? 0.5 : 1.0;  // half spectrum
       e = wgt * g * ((double)v.x * v.x + (double)v.y * v.y);
     }
@@ -93,51 +149,62 @@ __global__ void disp_kspace_kernel(int3 K, int nz, const float* __restrict__ G, 
     v.y *= g;
     spec[idx] = v;
   }
-  if (energy) {
+  if constexpr (WithEnergy) {
     for (int o = 16; o; o >>= 1) e += __shfl_xor_sync(0xffffffffu, e, o);
     if ((threadIdx.x & 31) == 0 && e != 0.0) atomicAdd(energy, e);
   }
 }
 
-// One thread per atom with a dispersion coefficient.
+__device__ __forceinline__ int wrap_mesh_index(int k, int length) {
+  return k < length ? k : k - length;
+}
+
+// Contract the mesh along z, then y, then x.
 template <int P>
-__global__ void disp_gather_kernel(int nActive, const int* __restrict__ active, const float4* __restrict__ pos,
-                                   const float* __restrict__ c, float3 invL, float3 r, int3 K,
-                                   const float* __restrict__ phi, float* force, int n) {
-  const int t = blockIdx.x * blockDim.x + threadIdx.x;
-  if (t >= nActive) return;
-  const int a = active[t];
-  const float ca = c[a];
+__global__ void disp_gather_kernel(int size, const int* __restrict__ active, const float4* __restrict__ pos,
+                                 const float* __restrict__ coeff, float3 invL, float3 r, int3 K,
+                                 const float* __restrict__ phi, float* __restrict__ force, int n) {
+  const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+  if (tid >= size) return;
+  const int a = active[tid];
+  const float c = coeff[a];
   int b[3];
   float f[3], tx[P], ty[P], tz[P], dx[P], dy[P], dz[P];
   frac(pos[a], invL, r, K, b, f);
-  bspline<P>(f[0], tx, dx);
-  bspline<P>(f[1], ty, dy);
-  bspline<P>(f[2], tz, dz);
+  spline_values<P, true>(f[0], tx, dx);
+  spline_values<P, true>(f[1], ty, dy);
+  spline_values<P, true>(f[2], tz, dz);
+  int z[P];
+#pragma unroll
+  for (int k = 0; k < P; ++k) z[k] = wrap_mesh_index(b[2] + k, K.z);
   float fx = 0.f, fy = 0.f, fz = 0.f;
+#pragma unroll
   for (int i = 0; i < P; ++i) {
-    int xi = b[0] + i; if (xi >= K.x) xi -= K.x;
+    const size_t plane = (size_t)wrap_mesh_index(b[0] + i, K.x) * K.y * K.z;
+    float sy = 0.f, sdy = 0.f, sydz = 0.f;
+#pragma unroll
     for (int j = 0; j < P; ++j) {
-      int yj = b[1] + j; if (yj >= K.y) yj -= K.y;
-      const float* row = phi + ((size_t)xi * K.y + yj) * K.z;
+      const float* row = phi + plane + (size_t)wrap_mesh_index(b[1] + j, K.y) * K.z;
       float sz = 0.f, sdz = 0.f;
 #pragma unroll
       for (int k = 0; k < P; ++k) {
-        int zk = b[2] + k; if (zk >= K.z) zk -= K.z;
-        const float v = row[zk];
+        const float v = __ldg(row + z[k]);
         sz += tz[k] * v;
         sdz += dz[k] * v;
       }
-      fx += dx[i] * ty[j] * sz;
-      fy += tx[i] * dy[j] * sz;
-      fz += tx[i] * ty[j] * sdz;
+      sy += ty[j] * sz;
+      sdy += dy[j] * sz;
+      sydz += ty[j] * sdz;
     }
+    fx += dx[i] * sy;
+    fy += tx[i] * sdy;
+    fz += tx[i] * sydz;
   }
-  // dE/du scaled by K, then F = -dE/dx = -(dE/du) R^T (u_d depends on x_j through R[j][d])
+  // Convert the gradient in mesh coordinates to Cartesian force.
   const float gx = K.x * fx, gy = K.y * fy, gz = K.z * fz;
-  force[a] = -ca * gx * invL.x;
-  force[n + a] = -ca * (gx * r.x + gy * invL.y);
-  force[2 * n + a] = -ca * (gx * r.y + gy * r.z + gz * invL.z);
+  force[a] = -c * gx * invL.x;
+  force[n + a] = -c * (gx * r.x + gy * invL.y);
+  force[2 * n + a] = -c * (gx * r.y + gy * r.z + gz * invL.z);
 }
 
 // |b(m)|^2 of order-P B-spline interpolation (Essmann et al., eq. 4.4)
@@ -220,11 +287,15 @@ DispPme::DispPme(const std::vector<float>& c, std::array<int, 3> grid, double be
   c_.upload(c);
   std::vector<int> act;
   for (int a = 0; a < n_; ++a) if (c[a] != 0.f) act.push_back(a);
-  if (pos) {  // initial spatial order (z-major bricks of 4 grid points); it degrades slowly as atoms diffuse
+  if (pos) {  // spatial order in reciprocal box coordinates
+    const double r10 = -tilt[0] / (box[0] * box[1]);
+    const double r20 = (tilt[0] * tilt[2] - tilt[1] * box[1]) / (box[0] * box[1] * box[2]);
+    const double r21 = -tilt[2] / (box[1] * box[2]);
     auto key = [&](int a) {
       const float4 p = (*pos)[a];
-      auto cell = [&](float x, double L, int k) { double f = x / L; f -= std::floor(f); return std::min(k - 1, (int)(f * k)) / 4; };
-      const long cx = cell(p.x, box[0], K_[0]), cy = cell(p.y, box[1], K_[1]), cz = cell(p.z, box[2], K_[2]);
+      auto cell = [&](double f, int k) { f -= std::floor(f); return std::min(k - 1, (int)(f * k)) / 4; };
+      const long cx = cell(p.x / box[0] + p.y * r10 + p.z * r20, K_[0]);
+      const long cy = cell(p.y / box[1] + p.z * r21, K_[1]), cz = cell(p.z / box[2], K_[2]);
       return (cx * 4096 + cy) * 4096 + cz;
     };
     std::stable_sort(act.begin(), act.end(), [&](int x, int y) { return key(x) < key(y); });
@@ -288,25 +359,31 @@ DispPme::~DispPme() {
   if (bwd_) cufftDestroy(bwd_);
 }
 
-void DispPme::compute(const CellView& cv, const float4* pos, float3* force, double* energy, bool withEnergy,
+void DispPme::compute(const CellView&, const float4* pos, float3* force, double* energy, bool withEnergy,
                       cudaStream_t s) {
   const int3 K = make_int3(K_[0], K_[1], K_[2]);
   const int nz = K_[2] / 2 + 1, total = K_[0] * K_[1] * nz;
-  grid_.zero(s);
-  auto spread = order_ == 4 ? disp_spread_kernel<4> : disp_spread_kernel<5>;
-  spread<<<blocks_for(nActive_ * 32, 128), 128, 0, s>>>(nActive_, active_.data(), pos, c_.data(), invL_, rOff_, K, grid_.data(),
-                                                        gridFixed_.size() ? gridFixed_.data() : nullptr);
-  if (gridFixed_.size()) {
+  if (!nActive_) {
+    CUDA_CHECK(cudaMemsetAsync(force, 0, (size_t)n_ * sizeof(float3), s));
+    return;
+  }
+  auto* fixed = gridFixed_.size() ? gridFixed_.data() : nullptr;
+  if (!fixed) grid_.zero(s);
+  auto spread = order_ == 4 ? (fixed ? disp_spread_kernel<4, true> : disp_spread_kernel<4, false>)
+                            : (fixed ? disp_spread_kernel<5, true> : disp_spread_kernel<5, false>);
+  spread<<<blocks_for((long)nActive_ * 32, 128), 128, 0, s>>>(nActive_, active_.data(), pos, c_.data(), invL_, rOff_,
+                                                           K, grid_.data(), fixed);
+  if (fixed) {
     const int ng = (int)grid_.size();
-    det_to_float_kernel<<<blocks_for(ng, 256), 256, 0, s>>>(ng, gridFixed_.data(), grid_.data());
+    det_to_float_kernel<<<blocks_for(ng, 256), 256, 0, s>>>(ng, fixed, grid_.data());
   }
   CUDA_CHECK_LAUNCH();
   cufftSetStream(fwd_, s);
   cufftSetStream(bwd_, s);
   if (cufftExecR2C(fwd_, grid_.data(), reinterpret_cast<cufftComplex*>(spectrum_.data())) != CUFFT_SUCCESS)
     fail("LJ-PME: forward FFT failed");
-  disp_kspace_kernel<<<blocks_for(total, 256), 256, 0, s>>>(K, nz, influence_.data(), spectrum_.data(),
-                                                            withEnergy ? energy : nullptr);
+  auto kspace = withEnergy && energy ? disp_kspace_kernel<true> : disp_kspace_kernel<false>;
+  kspace<<<blocks_for(total, 256), 256, 0, s>>>(K, nz, influence_.data(), spectrum_.data(), energy);
   CUDA_CHECK_LAUNCH();
   if (cufftExecC2R(bwd_, reinterpret_cast<cufftComplex*>(spectrum_.data()), grid_.data()) != CUFFT_SUCCESS)
     fail("LJ-PME: inverse FFT failed");
