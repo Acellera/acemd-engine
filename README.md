@@ -56,7 +56,7 @@ OpenMM is the reference for the physics.
 
 ```bash
 git fetch upstream --tags   # this repository; `gh repo fork --clone` sets the remote up
-git worktree add --detach ../acemd-engine-reference reference-1 && (cd ../acemd-engine-reference && ./build.sh)
+git worktree add --detach ../acemd-engine-reference reference-2 && (cd ../acemd-engine-reference && ./build.sh)
 python tools/check.py --baseline ../acemd-engine-reference/build/libacemd5.so
 ```
 

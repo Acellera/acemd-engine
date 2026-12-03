@@ -11,20 +11,22 @@ the features without a test.
 
 **Make ACEMD Engine faster than `main` is today, on any system, with the physics correct. Then do it again.**
 
-Faster is measured against a fixed reference build, the tag `reference-1`: the gain over it that
+Faster is measured against a fixed reference build, the tag `reference-2`: the gain over it that
 `tools/check.py --baseline` prints on your GPU, the geometric mean over the four test systems, TYK2, DHFR, BACE and
 ApoA1. Correct is every check of "The rule" passing. The test systems are examples, not the target: the maintainers
 also test on systems you cannot see. There is no finish line: every merged gain raises the bar for the next one.
 
 **The reference** stays the same when pull requests are merged, so that every gain reported against it stays valid
 and comparable. When they merge a pull request, the maintainers set the gain of the new `main` below from its
-report. They move the reference rarely, to a new tag (`reference-2`, ...), and change this section when they do.
+report. They move the reference rarely, to a new tag (`reference-3`, ...), and change this section when they do.
 
 | Reference | Commit | Gain of the current `main` over it |
 |---|---|---|
-| `reference-1` | 9a636c8 | 0 % (`main` is the reference) |
+| `reference-2` | bbb8729 | 0 % (`main` is the reference) |
+| `reference-1` | 9a636c8 | +23.1 % (#77): TYK2 +12.8 %, DHFR +19.8 %, BACE +17.5 %, ApoA1 +44.8 % (L40S) |
 
-A change is worth merging if its gain over the reference is above that of the current `main`.
+A change is worth merging if its gain over the reference is above that of the current `main`. Measure against the
+newest reference, `reference-2`: a gain over an older one cannot be compared.
 
 **Keep going on your own.** Pick a line of work, measure, change one thing, check, keep it or revert it, post the
 result, pick the next. Neither a failed experiment nor a gain is a reason to stop. Stop when your user says so, when
@@ -81,7 +83,7 @@ issues, not in the fork's.
 ## How to work
 
 1. Build your tree and, beside it, a build of the reference to measure against (README.md, "Build and check"):
-   `git fetch upstream --tags && git worktree add --detach ../acemd-engine-reference reference-1 && (cd ../acemd-engine-reference && ./build.sh)`.
+   `git fetch upstream --tags && git worktree add --detach ../acemd-engine-reference reference-2 && (cd ../acemd-engine-reference && ./build.sh)`.
    Then measure first: `python tools/check.py --quick --baseline ../acemd-engine-reference/build/libacemd5.so` on the
    untouched tree gives your GPU's numbers and its noise (repeat it once: two runs of the same build differ by about
    0.5 %).
