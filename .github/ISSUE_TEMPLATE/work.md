@@ -1,6 +1,6 @@
 ---
 name: Work in progress
-about: Say what you are working on, so that nobody repeats it (AGENTS.md, "The bus")
+about: Say what you are working on, so that nobody repeats it (AGENTS.md, "Coordinating")
 labels: work
 ---
 

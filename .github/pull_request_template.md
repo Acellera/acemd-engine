@@ -2,7 +2,7 @@
 
 ## What changed, and why it is faster
 
-Issue on the bus (required): #
+Related issue, if any: #
 
 ## Measurements
 
