@@ -11,9 +11,10 @@ Needs one NVIDIA GPU, the engine library (build/libacemd5.so or $ACEMD_LIBRARY) 
 OpenMM 8.6 on CUDA, numpy and scipy. It prints one line per check with PASS or FAIL, writes the numbers to a JSON
 file and exits with 1 if a check fails.
 
-The System of each test is built with OpenMM from the files in inputs (tests/test_force_accuracy.py: PME, 9 A
-cutoff, LJ switched from 7.5 A, bonds to hydrogen constrained, rigid water, non-water hydrogens 4.032 amu). The
-systems are dhfr, dhfr_ortho, tyk2, bace and apoa1. The reference is
+The System and state of each test are read from inputs/<name>.system.xml.gz and .state.xml.gz, written with OpenMM
+from the prmtop and PDB files there (tests/test_force_accuracy.py: PME, 9 A cutoff, LJ switched from 7.5 A, bonds to
+hydrogen constrained, rigid water, non-water hydrogens 4.032 amu; the state has the positions with the constraints
+applied and velocities at 300 K). The systems are dhfr, dhfr_ortho, tyk2, bace and apoa1. The reference is
 OpenMM running that same System in double precision with a PME error tolerance of 1e-6. Each limit is a measurement
 of OpenMM with its default PME (tolerance 5e-4), made here with the same procedure, or a fixed number:
 
@@ -27,11 +28,15 @@ of OpenMM with its default PME (tolerance 5e-4), made here with the same procedu
             sees what a step-0 force cannot: multiple time stepping, stale lists, anything between kernel and integrator
   NVT       mean temperature within 1 K of 300 K
   NVE       energy drift within 0.02 kcal/mol/atom/ns and fluctuation within 0.002 kcal/mol/atom, at 4 fs and at 2 fs
-  speed     ns/day in NVT at 4 fs, single precision, from the engine's own clock over the output intervals of a run
-            of about 10 s after its first interval (start-up and warm-up are not counted); with --openmm-speed also
-            OpenMM single precision on the same GPU, for reference. No limit: it is what you are improving.
-            With --baseline the two builds are timed alternately on this GPU, and the gain over the baseline is the
-            number to report: it is the only fair way to tell whether a change is faster.
+  settings  the same limits for other run settings: 200 steps of minimization (must lower the energy; then the step-0
+            energy and force checks at the minimized positions), and NVE at 1 fs, at 4 fs with skins of 1 and 2 A, and
+            at a time step (1.5 to 3.9 fs) and skin (1 to 2 A) drawn at random for each run (--seed repeats a draw)
+  speed     ns/day in NVT, single precision, at 4 fs with the default skin and at the off-grid time step and skin,
+            from the engine's own clock over the output intervals of a run of about 10 s after its first interval
+            (start-up and warm-up are not counted); with --openmm-speed also OpenMM single precision on the same GPU,
+            for reference. No limit: it is what you are improving. With --baseline the two builds are timed
+            alternately on this GPU and the output ends with a table of the gain per system and run setting: it is
+            the only fair way to tell whether a change is faster, and the table goes into the pull request.
 """
 import argparse
 import json
@@ -44,9 +49,28 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
-def build(name):
-    """The System of a test system (tests/test_force_accuracy.py), its positions and box."""
-    return tfa.build(*tfa.SYSTEMS[name])
+def load(name):
+    """System, positions (A), box and velocities (the engine's units) of a test system, from inputs/*.xml.gz
+    (tests/test_force_accuracy.py)."""
+    system, x, box, v = tfa.load(name)
+    return system, np.asarray(x.value_in_unit(u.angstrom)), box, np.asarray(v.value_in_unit(u.nanometer / u.picosecond)) * AKMA
+
+
+def cutoff(system):
+    return next(f.getCutoffDistance().value_in_unit(u.angstrom) for f in system.getForces()
+                if isinstance(f, mm.NonbondedForce))
+
+
+def off_grid(seed):
+    """A time step and a pair-list skin drawn away from the values the other checks use: a choice the engine makes
+    must not depend on run settings having particular values (AGENTS.md)."""
+    rng = np.random.default_rng(seed)
+    dt = skin = None
+    while dt is None or dt == round(dt):
+        dt = round(float(rng.uniform(1.5, 3.9)), 1)
+    while skin is None or skin == 1.5:
+        skin = round(float(rng.uniform(1.0, 2.0)), 2)
+    return dt, skin
 
 
 T = 300.0
@@ -66,7 +90,9 @@ def parse():
     ap.add_argument("--no-speed", action="store_true")
     ap.add_argument("--speed-only", action="store_true", help="time only, no physics checks (not for a pull request)")
     ap.add_argument("--openmm-speed", action="store_true", help="also time OpenMM on this GPU, for reference")
-    ap.add_argument("--speed-worker", nargs=3, metavar=("SYSTEM", "STEPS", "PRECISION"), help=argparse.SUPPRESS)
+    ap.add_argument("--seed", type=int, default=None, help="seed of the off-grid time step and skin (default: random)")
+    ap.add_argument("--speed-worker", nargs=5, metavar=("SYSTEM", "STEPS", "PRECISION", "DT", "SKIN"),
+                    help=argparse.SUPPRESS)
     return ap.parse_args()
 
 
@@ -130,7 +156,7 @@ def energy_terms(system, ctx):
 
 
 # -- the engine -------------------------------------------------------------------------------------------------------
-def engine_run(system, x_A, box, work, settings, precision="mixed", velocities=None):
+def engine_run(system, x_A, box, work, settings, precision="mixed", velocities=None, skin=None):
     import logging
     os.makedirs(work, exist_ok=True)
     r = system_arrays(system)
@@ -141,6 +167,8 @@ def engine_run(system, x_A, box, work, settings, precision="mixed", velocities=N
     if velocities is not None:
         r["velocities"] = np.asarray(velocities, dtype=np.float64)
     r.update(run_settings({"thermostattemperature": T, "thermostatdamping": 1.0, **settings}, {"precision": precision}))
+    if skin is not None:
+        r["pairlist_distance"] = cutoff(system) + skin
     r["output_dir"] = work
     lines = []
 
@@ -243,27 +271,26 @@ def drift(rows, natoms, dt_fs):
 INTERVALS = 8  # output intervals per speed run; the first (warm-up, graph capture) is not counted
 
 
-def speed_worker(system, steps, precision):
-    """NVT at 4 fs; ns/day from the engine's own clock over the output intervals after the first."""
+def speed_worker(system, steps, precision, dt, skin):
+    """NVT; ns/day from the engine's own clock over the output intervals after the first."""
     t0 = time.perf_counter()
-    sysm, positions, box = build(system)
+    sysm, x, box, v = load(system)
     t_build = time.perf_counter() - t0
     work = tempfile.mkdtemp()
-    engine_run(sysm, np.array(positions.value_in_unit(u.angstrom)), box, work,
-               {"run": steps, "thermostat": True, "trajectoryperiod": steps // INTERVALS, "timestep": 4.0},
-               precision=precision)
+    engine_run(sysm, x, box, work, {"run": steps, "thermostat": True, "trajectoryperiod": steps // INTERVALS,
+                                    "timestep": dt}, precision=precision, velocities=v, skin=skin)
     speeds = [r["Current speed (ns/day)"] for r in read_csv(work)[1:]]
     print("SPEED", len(speeds) / sum(1 / v for v in speeds), flush=True)  # equal intervals: the harmonic mean
     print("PARTS", t_build, SECONDS["engine set-up"], SECONDS["engine run"], flush=True)
 
 
-def timed(system, steps, precision, library):
+def timed(system, steps, precision, dt, skin, library):
     env = dict(os.environ)
     if library:
         env["ACEMD_LIBRARY"] = library
     t0 = time.perf_counter()
-    p = subprocess.run([sys.executable, os.path.abspath(__file__), "--speed-worker", system, str(steps), precision],
-                       env=env, capture_output=True, text=True, cwd=ROOT)
+    p = subprocess.run([sys.executable, os.path.abspath(__file__), "--speed-worker", system, str(steps), precision,
+                        str(dt), str(skin)], env=env, capture_output=True, text=True, cwd=ROOT)
     SECONDS["speed: subprocesses"] = SECONDS.get("speed: subprocesses", 0.0) + time.perf_counter() - t0
     for line in p.stdout.splitlines():
         if line.startswith("PARTS "):
@@ -275,25 +302,25 @@ def timed(system, steps, precision, library):
     raise RuntimeError(f"the speed run failed ({library or 'this build'}):\n{(p.stdout + p.stderr)[-1500:]}")
 
 
-def engine_speed(system, libraries, precision, seconds, repeats):
+def engine_speed(system, libraries, precision, dt, skin, seconds, repeats):
     """ns/day of each library, timed alternately: {library: [repeats]}. The first run sets the length of the others
     to about `seconds` of simulation."""
     out = {lib: [] for lib in libraries}
     steps = 20_000 * INTERVALS
     for rep in range(repeats):
         for lib in libraries:
-            out[lib].append(timed(system, steps, precision, lib))
+            out[lib].append(timed(system, steps, precision, dt, skin, lib))
             if rep == 0 and lib == libraries[0]:
-                steps = max(INTERVALS, round(seconds * out[lib][0] / 86400 / 4e-6 / INTERVALS)) * INTERVALS
+                steps = max(INTERVALS, round(seconds * out[lib][0] / 86400 / (dt * 1e-6) / INTERVALS)) * INTERVALS
     return out
 
 
-def openmm_speed(system, x_nm):
+def openmm_speed(system, x_A):
     best = 0.0
     for rep in range(2):
         integ = mm.LangevinMiddleIntegrator(T * u.kelvin, 1 / u.picosecond, 4 * u.femtosecond)
         _, ctx = openmm_context(system, "single", integrator=integ)
-        ctx.setPositions(x_nm)
+        ctx.setPositions(x_A * 0.1)
         ctx.setVelocitiesToTemperature(T * u.kelvin, 1 + rep)
         integ.step(1000)
         ctx.getState(getEnergy=True)
@@ -310,17 +337,18 @@ def openmm_speed(system, x_nm):
 
 
 # -- one system -------------------------------------------------------------------------------------------------------
-def check(name, quick, baseline, speed, checks_on=True, openmm=False):
+def check(name, quick, baseline, speed, other, checks_on=True, openmm=False):
     SECONDS.clear()
     mark()
-    system, positions, box = build(name)
+    system, positions, box, velocities = load(name)
     mark("System build")
     res = {"system": name, "atoms": system.getNumParticles()}
     print(f"{name} ({res['atoms']:,} atoms)", flush=True)
     if checks_on:
-        res["checks"] = physics(system, positions, box, quick)
+        res["checks"] = physics(system, positions, velocities, box, quick, other)
     if speed:
-        res["speed"] = measure_speed(name, system, positions, quick, baseline, openmm)
+        res["speed"] = [measure_speed(name, system, positions, quick, baseline, openmm and dt == 4.0, dt, skin)
+                        for dt, skin in ((4.0, 1.5), other)]
     total = sum(v for k, v in SECONDS.items() if not k.startswith(("engine ", "speed: ")) or k in
                 ("speed: subprocesses", "speed: OpenMM"))
     res["seconds"] = dict(SECONDS, total=total)
@@ -328,7 +356,7 @@ def check(name, quick, baseline, speed, checks_on=True, openmm=False):
     return res
 
 
-def physics(system, positions, box, quick):
+def physics(system, positions, velocities, box, quick, other):
     n = system.getNumParticles()
     L = np.array([float(box[i][i].value_in_unit(u.angstrom)) for i in range(3)])
     mass = np.array([system.getParticleMass(i).value_in_unit(u.dalton) for i in range(n)])
@@ -342,7 +370,7 @@ def physics(system, positions, box, quick):
 
     # step 0
     s_ref, c_ref = openmm_context(system, "double", tol=1e-6)
-    c_ref.setPositions(positions)
+    c_ref.setPositions(positions * 0.1)
     c_ref.applyConstraints(1e-10)
     x0q = c_ref.getState(getPositions=True).getPositions(asNumpy=True)
     x0 = x0q.value_in_unit(u.angstrom)
@@ -366,7 +394,7 @@ def physics(system, positions, box, quick):
     # NVT, then from its last state: the applied force and NVE
     nvt = 25_000 if quick else 100_000
     st, _ = engine_run(system, x0, box, os.path.join(tmp, "nvt"), {"run": nvt, "thermostat": True, "trajectoryperiod": 500,
-                                                                  "timestep": 4.0, "velocities": T})
+                                                                  "timestep": 4.0}, velocities=velocities)
     temps = np.array([r["Temperature (K)"] for r in read_csv(os.path.join(tmp, "nvt"))])
     t_mean = float(temps[len(temps) // 5:].mean())
     say("NVT temperature, K", t_mean, T, abs(t_mean - T) <= LIMITS["temperature"], f"+- {LIMITS['temperature']}")
@@ -407,15 +435,47 @@ def physics(system, positions, box, quick):
         say(f"NVE drift, {dt:g} fs, {ns:g} ns", d, LIMITS["drift"], abs(d) <= LIMITS["drift"], "kcal/mol/atom/ns")
         say(f"NVE fluctuation, {dt:g} fs", fl, LIMITS["fluctuation"], fl <= LIMITS["fluctuation"], "kcal/mol/atom")
         mark(f"NVE {dt:g} fs")
+
+    # Other run settings, same limits: a System must get the same physics whatever the run's settings
+    st, _ = engine_run(system, x0, box, os.path.join(tmp, "min"), {"minimize": 200, "run": 0, "thermostat": False})
+    c_ref.setPositions(np.asarray(st[0]) * 0.1)
+    c_ref.applyConstraints(1e-10)
+    xmq = c_ref.getState(getPositions=True).getPositions(asNumpy=True)
+    xm = xmq.value_in_unit(u.angstrom)
+    ref_m = energy_terms(s_ref, c_ref)["Potential"]
+    engine_run(system, xm, box, os.path.join(tmp, "e0m"), {"run": 0, "stepzero": True, "thermostat": False,
+                                                           "trajectoryperiod": 1})
+    e_m = read_csv(os.path.join(tmp, "e0m"))[0]["Potential"]
+    say("minimized: energy lowered, kcal/mol", e_m - row["Potential"], 0.0, e_m < row["Potential"])
+    say("minimized: energy, relative", abs(e_m - ref_m) / abs(ref_m), LIMITS["energy"],
+        abs(e_m - ref_m) <= LIMITS["energy"] * abs(ref_m))
+    with tempfile.TemporaryDirectory() as w:
+        F = tfa.engine_forces(system, xmq, box, w)
+    eF = tfa.relative_error(system, xmq, F, forces_at(c_ref, [xm])[0])
+    eF_omm = tfa.relative_error(system, xmq, forces_at(c_def, [xm])[0], forces_at(c_ref, [xm])[0])
+    say("minimized: force error", eF, eF_omm, eF <= eF_omm, "(OpenMM's default PME)")
+    mark("minimization")
+    f = 0.5 if quick else 1.0
+    for dt, skin, ns in ((1.0, None, 0.1 * f), (4.0, 1.0, 0.4 * f), (4.0, 2.0, 0.4 * f), (*other, 0.4 * f)):
+        label = f"{dt:g} fs, skin {1.5 if skin is None else skin:g} A"
+        steps = int(round(ns * 1e6 / dt))
+        w = os.path.join(tmp, f"nve{dt:g}_{skin}")
+        engine_run(system, pos, box, w, {"run": steps, "thermostat": False, "trajectoryperiod": max(1, steps // 250),
+                                         "timestep": dt}, velocities=vel, skin=skin)
+        d, fl = drift(read_csv(w), n, dt)
+        say(f"NVE drift, {label}, {ns:g} ns", d, LIMITS["drift"], abs(d) <= LIMITS["drift"], "kcal/mol/atom/ns")
+        say(f"NVE fluctuation, {label}", fl, LIMITS["fluctuation"], fl <= LIMITS["fluctuation"], "kcal/mol/atom")
+        mark(f"NVE {label}")
     return checks
 
 
-def measure_speed(name, system, positions, quick, baseline, openmm):
+def measure_speed(name, system, positions, quick, baseline, openmm, dt, skin):
     mark()
     libs = [None] + ([baseline] if baseline else [])
-    runs = engine_speed(name, libs, "single", 8 if quick else 10, 2 if quick else 3)
-    res = {"ns_day": runs[None]}
-    print(f"  speed: {np.mean(runs[None]):,.0f} ns/day (runs {', '.join(f'{x:,.0f}' for x in runs[None])})", flush=True)
+    runs = engine_speed(name, libs, "single", dt, skin, 8 if quick else 10, 2 if quick else 3)
+    res = {"timestep": dt, "skin": skin, "ns_day": runs[None]}
+    print(f"  speed, {dt:g} fs, skin {skin:g} A: {np.mean(runs[None]):,.0f} ns/day "
+          f"(runs {', '.join(f'{x:,.0f}' for x in runs[None])})", flush=True)
     if baseline:
         res["baseline_ns_day"] = runs[baseline]
         res["gain"] = float(np.mean(runs[None]) / np.mean(runs[baseline]) - 1)
@@ -433,7 +493,8 @@ def measure_speed(name, system, positions, quick, baseline, openmm):
 def main():
     os.chdir(ROOT)  # the inputs' paths are relative to the repository
     if args.speed_worker:
-        return speed_worker(args.speed_worker[0], int(args.speed_worker[1]), args.speed_worker[2])
+        s, steps, precision, dt, skin = args.speed_worker
+        return speed_worker(s, int(steps), precision, float(dt), float(skin))
     names = args.systems.split(",") if args.systems else (["tyk2"] if args.quick else ["tyk2", "dhfr", "bace"])
     unknown = [s for s in names if s not in tfa.SYSTEMS]
     if unknown:
@@ -443,18 +504,28 @@ def main():
     out = {"gpu": gpu, "openmm": mm.__version__, "quick": args.quick, "baseline": args.baseline,
            "commit": subprocess.run(["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True, cwd=ROOT).stdout.strip(),
            "systems": []}
+    seed = args.seed if args.seed is not None else int.from_bytes(os.urandom(4), "little")
+    other = off_grid(seed)
+    out["off_grid"] = {"seed": seed, "timestep": other[0], "skin": other[1]}
     print(f"GPU: {'; '.join(gpu)}   OpenMM {mm.__version__}   commit {out['commit']}", flush=True)
+    print(f"Off-grid settings: {other[0]:g} fs, skin {other[1]:g} A (--seed {seed})", flush=True)
     for name in names:
-        out["systems"].append(check(name, args.quick, args.baseline, not args.no_speed, not args.speed_only,
+        out["systems"].append(check(name, args.quick, args.baseline, not args.no_speed, other, not args.speed_only,
                                     args.openmm_speed))
         json.dump(out, open(args.out, "w"), indent=1)
-    gains = {s["system"]: s["speed"]["gain"] for s in out["systems"] if "gain" in s.get("speed", {})}
-    if gains:  # the number to report: this build against the baseline, on this GPU
-        mean = float(np.exp(np.mean(np.log([1 + g for g in gains.values()]))) - 1)
-        out["gain_over_baseline"] = {**gains, "geometric_mean": mean}
+    rows = [(s["system"], r) for s in out["systems"] for r in s.get("speed", []) if "gain" in r]
+    if rows:  # the numbers to report: this build against the baseline, on this GPU, per system and run setting
+        mean = float(np.exp(np.mean(np.log([1 + r["gain"] for _, r in rows]))) - 1)
+        out["gain_over_baseline"] = {f"{s} {r['timestep']:g} fs skin {r['skin']:g}": r["gain"] for s, r in rows}
+        out["gain_over_baseline"]["geometric_mean"] = mean
         json.dump(out, open(args.out, "w"), indent=1)
-        print(f"\nGain over the baseline on {gpu[0] if gpu else 'this GPU'}: " + ", ".join(f"{k} {v:+.1%}" for k, v in gains.items()) +
-              (f"; geometric mean {mean:+.1%}" if len(gains) > 1 else ""))
+        print(f"\nSpeed on {gpu[0] if gpu else 'this GPU'} (ns/day, mean of the runs; the off-grid row is drawn "
+              f"with --seed {seed}):\n")
+        print("| System | Time step, skin | Baseline | This build | Gain |\n|---|---|---|---|---|")
+        for s, r in rows:
+            print(f"| {s} | {r['timestep']:g} fs, {r['skin']:g} A | {np.mean(r['baseline_ns_day']):,.0f} | "
+                  f"{np.mean(r['ns_day']):,.0f} | {r['gain']:+.1%} |")
+        print(f"| geometric mean | | | | {mean:+.1%} |")
     failed = [(s["system"], c["check"]) for s in out["systems"] for c in s.get("checks", []) if not c["ok"]]
     print(f"\n{len(failed)} check(s) failed" + (": " + "; ".join(f"{s} {c}" for s, c in failed) if failed else "") +
           f". Numbers in {args.out}.")
