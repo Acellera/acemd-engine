@@ -756,7 +756,7 @@ Simulation::Simulation(const EngineInput& in) : cfg_(in.cfg) {
                                !std::getenv("ACEMD_BCC_MINRATIO") && !std::getenv("ACEMD_BCC_COMPOSED_NEAR");
       const double skin=cfg_.pairlistdist-cfg_.cutoff;
       if (defaultMesh && esp_.bcc && cfg_.bccratio<0 && !cfg_.ljpme && !cfg_.barostat && !box_.tri &&
-          !cfg_.deterministic && !cfg_.fastmode && !cfg_.compactlj && !cfg_.openmmswitch && cfg_.minimize==0 &&
+          !cfg_.deterministic && !cfg_.fastmode && !cfg_.compactlj && !cfg_.openmmswitch &&
           !top_.charmm && top_.vsites.empty() && !gbParams_ && nRestraints_==0 && nRepulsions_==0 &&
           cfg_.switching && top_.nLjTypes<=32 &&
           hmax<=1.45*hmin && w>=.80 && q2>0.) {
@@ -850,7 +850,7 @@ Simulation::Simulation(const EngineInput& in) : cfg_(in.cfg) {
   // modify either explicit switch choice or the legacy fastmode approximation.
   if (!cfg_.fastmode && !cfg_.compactlj && !cfg_.openmmswitch && cfg_.switching &&
       esp_.bcc && !smallBox_ && !box_.tri && cfg_.bccratio <= 0. && rigidWaterChargeFraction >= .80 &&
-      !cfg_.ljpme && !cfg_.barostat && !cfg_.deterministic && !in.cfg.minimize && !gbParams_ &&
+      !cfg_.ljpme && !cfg_.barostat && !cfg_.deterministic && !gbParams_ &&
       !top_.charmm && top_.vsites.empty() && nRestraints_ == 0 && nRepulsions_ == 0 && top_.nLjTypes <= 32 &&
       !std::getenv("ACEMD_NO_C2_LJ")) {
     // Propose moving the outer support in by 40% of the original switching
@@ -899,16 +899,16 @@ Simulation::Simulation(const EngineInput& in) : cfg_(in.cfg) {
     if (cs.clusters[c].isWater)
       for (int k = 0; k < 3; ++k) rigidBody[cs.clusters[c].atom[k]] = (int)c;
   // The extra role-list policy is for ordinary constrained, fixed-box BCC MD at any cutoff, time step and skin (the
-  // travel budgets scale with the skin, and the stencil fit falls back). Minimization and the untested features
-  // (docs/ENGINE.md) keep their existing policy.
+  // travel budgets scale with the skin, and the stencil fit falls back), and for minimization, which rebuilds the
+  // lists at every evaluation. The untested features (docs/ENGINE.md) keep their existing policy.
   np.modelRole3 = cfg_.bccratio < 0 && constraints_ && !fromCheckpoint &&
-                  !cfg_.barostat && !cfg_.minimize && !cfg_.deterministic && !cfg_.ljpme &&
+                  !cfg_.barostat && !cfg_.deterministic && !cfg_.ljpme &&
                   !cfg_.fastmode && !cfg_.compactlj && !cfg_.openmmswitch && !top_.charmm &&
                   top_.vsites.empty() && !gb_ && !nRestraints_ && !nRepulsions_;
   // Keep untested integration and nonbonded modes on their original force path.
   np.splitCorrections = !cfg_.deterministic && !cfg_.fastmode && !cfg_.barostat && !cfg_.ljpme &&
                         !top_.charmm && !forceExt_.size() && !resumedFromCheckpoint_ && !nonperiodic_ &&
-                        !box_.tri && cfg_.minimize == 0 && constraints_ &&
+                        !box_.tri && constraints_ &&
                         std::getenv("ACEMD_INLINE_CORRECTIONS") == nullptr;
   nonbonded_ = std::make_unique<Nonbonded>(top_, np, box_, rigidBody);
   np_ = np;
@@ -969,9 +969,10 @@ Simulation::Simulation(const EngineInput& in) : cfg_(in.cfg) {
     std::array<int, 3> K = cfg_.pmegrid;
     for (int d = 0; d < 3; ++d)
       if (K[d] <= 0) K[d] = pme_grid_size(boxDims_[d], cfg_.pmegridspacing);
-    // Keep the legacy path for minimization and features not covered by the cell-list MD checks.
+    // Keep the legacy path for features not covered by the cell-list MD checks (minimization never uses the plan:
+    // it evaluates with energies).
     const bool flexSpread = !cfg_.ljpme && !cfg_.barostat && !cfg_.deterministic && !cfg_.fastmode &&
-                            !top_.charmm && top_.vsites.empty() && cfg_.minimize==0 && cs.nWaters>0;
+                            !top_.charmm && top_.vsites.empty() && cs.nWaters>0;
     const bool allowGatherPlan = flexSpread && constraints_ && !box_.tri && !nonperiodic_ &&
         !fromCheckpoint && !gb_ && !nRestraints_ && !nRepulsions_ && !forceExt_.size();
     pme_ = std::make_unique<Pme>(top_.charge, K, alpha, boxDims_, esp ? &esp_ : nullptr, flexSpread, allowGatherPlan);
@@ -1734,7 +1735,7 @@ void Simulation::run() {
   // folds out code for mixed precision, SETTLE and the unthermostatted integrator.
   // Keep untested pathways on the generic drift.
   const bool specializeMiddle = esp_.bcc && !box_.tri && !nonbonded_->small() && !cfg_.barostat &&
-      !cfg_.deterministic && !cfg_.ljpme && !cfg_.fastmode && !cfg_.minimize && !disp_ &&
+      !cfg_.deterministic && !cfg_.ljpme && !cfg_.fastmode && !disp_ &&
       !gb_ && !restraints_ && !nRepulsions_ && !forceExt_.size() && !vsiteAtom_.size() && !top_.charmm && !resumedFromCheckpoint_;
   auto stepBody = [&](long step, bool energyStep, bool wrapStep, bool exactVel) {
     int* const rebuildFlag = nonbonded_->rebuild_flag();  // the current Nonbonded's (the barostat may replace it)
