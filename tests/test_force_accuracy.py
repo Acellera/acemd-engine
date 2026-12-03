@@ -9,11 +9,8 @@ must be at most 1e-3 (OpenMM's own default PME, tolerance 5e-4, gives about 5e-4
 
 usage: python tests/test_force_accuracy.py [systems]   (needs a GPU, build/libacemd5.so or $ACEMD_LIBRARY, OpenMM
 with CUDA, scipy). ACEMD_TEST_FASTMODE=1 checks the fastmode defaults.
-The tests read the System and its state from inputs/<name>.system.xml.gz and inputs/<name>.state.xml.gz;
-`python tests/test_force_accuracy.py --write-inputs [systems]` writes them from the prmtop and PDB (no GPU needed).
 """
 import argparse
-import gzip
 import math
 import os
 import sys
@@ -135,35 +132,10 @@ def relative_error(system, positions, force, ref):
     return float(np.sqrt((D.reshape(-1, 3) ** 2).sum(1).mean() / (ref ** 2).sum(1).mean()))
 
 
-def _xml(name, kind):
-    return os.path.join(ROOT, "inputs", f"{name}.{kind}.xml.gz")
-
-
-def write_inputs(name):
-    """The System built from the prmtop, and its state: the PDB positions with the constraints applied, velocities
-    at 300 K (seeded) and the box. Fixed gzip time stamps: the same OpenMM writes the same bytes."""
-    system, positions, box = build(*SYSTEMS[name])
-    ctx = mm.Context(system, mm.VerletIntegrator(1e-3), mm.Platform.getPlatformByName("Reference"))
-    ctx.setPositions(positions)
-    ctx.applyConstraints(1e-10)
-    ctx.setVelocitiesToTemperature(300 * u.kelvin, 2026)
-    state = ctx.getState(getPositions=True, getVelocities=True)
-    for kind, obj in (("system", system), ("state", state)):
-        with open(_xml(name, kind), "wb") as raw, gzip.GzipFile(fileobj=raw, mode="wb", mtime=0) as f:
-            f.write(mm.XmlSerializer.serialize(obj).encode())
-
-
-def load(name):
-    """System, positions, box and velocities (OpenMM units) of a test system, from inputs/ (write_inputs)."""
-    system, state = (mm.XmlSerializer.deserialize(gzip.open(_xml(name, k), "rt").read()) for k in ("system", "state"))
-    return (system, state.getPositions(asNumpy=True), state.getPeriodicBoxVectors(),
-            state.getVelocities(asNumpy=True))
-
-
 def check(names=None):
     results = {}
     for name in names or SYSTEMS:
-        system, positions, box, _ = load(name)
+        system, positions, box = build(*SYSTEMS[name])
         with tempfile.TemporaryDirectory() as work:
             err = relative_error(system, positions, engine_forces(system, positions, box, work),
                                  openmm_forces(system, positions, box))
@@ -180,11 +152,6 @@ def test_force_accuracy():
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("systems", nargs="*")
-    ap.add_argument("--write-inputs", action="store_true")
     a = ap.parse_args()
-    if a.write_inputs:
-        for name in a.systems or SYSTEMS:
-            write_inputs(name)
-        sys.exit(0)
     res = check(a.systems or None)
     sys.exit(0 if all(v <= TOLERANCE for v in res.values()) else 1)

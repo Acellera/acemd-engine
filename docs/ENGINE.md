@@ -112,8 +112,7 @@ c++ -std=c++17 -O3 -Isrc tests/test_bcc_ortho.cpp src/{prolate,bcc_ortho}.cpp -o
 ## Open work
 
 **Features without a test here.** The checks cover AMBER force fields with three-site water in rectangular boxes of
-62 to 109 A, PME with a 9 A cutoff, Langevin NVT and NVE at 1 to 4 fs with pair-list skins of 1 to 2 A, minimization,
-in mixed and single precision. The engine
+62 to 109 A, PME with a 9 A cutoff, Langevin NVT and NVE at 4 and 2 fs, in mixed and single precision. The engine
 also implements what follows, and nothing in this repository would notice if a change broke it. A pull request that
 adds such a test (a measurement against OpenMM with a limit, as in `tools/check.py`) is as welcome as one that adds
 speed, and until a feature has a test, leave its code path as it is:
@@ -124,8 +123,9 @@ speed, and until a feature has a test, leave its code path as it is:
 - the Monte Carlo barostats (isotropic, anisotropic, membrane);
 - implicit solvent (HCT, OBC1, OBC2);
 - virtual sites (four-site water);
+- minimization;
 - positional restraints and the repulsion force (`restraints.cu`; the binding here does not pass them);
-- flexible molecules (no constraints) and time steps above 4 fs;
+- flexible molecules (no constraints) and time steps other than 2 and 4 fs;
 - restart from `restart.chk`, the XTC writer, the deterministic mode, `fastmode`, LJ-PME.
 
 **Open problems.** The cause of ApoA1's energy drift at 4 fs; why ApoA1 gains less over OpenMM than the proteins do; two-mesh grids

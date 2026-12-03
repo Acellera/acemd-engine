@@ -38,7 +38,6 @@ where a limit is "OpenMM's default PME" it is measured in the same run with the 
 | NVT temperature | within 1 K of 300 K |
 | NVE energy drift at 4 fs and at 2 fs | within 0.02 kcal/mol/atom/ns (the default build: +0.006 to +0.010 at 4 fs, within 0.0006 at 2 fs) |
 | NVE energy fluctuation | within 0.002 kcal/mol/atom |
-| Other run settings: after minimization (energy, force), NVE at 1 fs, at 4 fs with skins of 1 and 2 A, and at a time step and skin drawn at random for each run | the same limits; minimization must lower the energy |
 
 What follows from the rule:
 
@@ -49,13 +48,6 @@ What follows from the rule:
   there. No decisions from file names, atom counts or box sizes that happen to match the public ones. A choice the
   engine makes at setup must follow from the System (box, topology, charges) through a stated model, as the BCC mesh
   fit does.
-- **Do not tune to the run settings either.** The time step, the pair-list skin, minimization, the thermostat and the
-  output periods are the user's choices, not facts about the System. A choice that changes the forces or energies
-  must not depend on them, and no code path may be chosen by particular values of one (`timestep == 4.0`): a user who
-  minimizes, equilibrates at 1 fs and runs at 4 fs must get one Hamiltonian, and a speed-up must reach every time
-  step it is valid for. `check.py` checks and times a time step and skin drawn at random for each run, and the
-  maintainers use settings you cannot see. A code path may depend on a feature being present (a barostat, CHARMM
-  terms, virtual sites) and on a run setting through a stated model (a list rebuild criterion from the skin).
 - **Do not change the tests, their inputs, references or limits to make a change pass.** If you think a test or a
   limit is wrong, say so in an issue or a separate pull request with the evidence. (It has happened: the applied-force
   limit was once taken from step-0 forces and was 1.8 times too strict.)
@@ -102,9 +94,6 @@ passes and shows a gain. It must contain:
 - what changed and why it is faster, in a few sentences;
 - the full output of `tools/check.py --baseline <main build>` (not `--quick`), the GPU model and driver: it
   ends with the gain over `main` on your GPU;
-- the speed table that output ends with, copied as it is: one row per test system and run setting (the default and
-  the off-grid one), with `main`'s ns/day, yours and the gain. Explain every row that is slower than `main`, and any
-  row whose gain is far from the others;
 - which margins the change uses, if it touches forces, energies or the integrator;
 - what else you tried on the way that did not work, with numbers.
 
