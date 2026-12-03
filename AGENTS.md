@@ -77,14 +77,14 @@ repository's issues, not in the fork's.
 4. Keep it only if it is faster **beyond the noise** and every check passes. Otherwise revert it, and write down what
    you tried and what you measured: a negative result with its numbers saves the next person the experiment.
 5. Before opening a pull request run the full check, `python tools/check.py --baseline ...` (TYK2, DHFR and BACE,
-   about 30 minutes).
+   about 11 minutes on an L40S).
 
 **The number to report is the gain over the current code**, and you have the current code: `--baseline` times your
 build and the build of `main` alternately on your GPU in one session and ends with the gain per system and its
 geometric mean. That is the only fair comparison, and a gain of a few percent can only be seen this way (two runs of
 one build differ by up to 2 %). Do not compare ns/day between machines, including with the numbers in this
-repository. `check.py` also times OpenMM on your GPU, for reference only: OpenMM is the reference for the physics,
-not the yardstick for a change.
+repository. `check.py --openmm-speed` also times OpenMM on your GPU, for reference only: OpenMM is the reference for
+the physics, not the yardstick for a change.
 
 ## The pull request
 

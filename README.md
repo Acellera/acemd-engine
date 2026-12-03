@@ -38,8 +38,8 @@ numpy and scipy.
 
 ```bash
 CUDA_ARCHITECTURES=89 ./build.sh     # build/libacemd5.so; 89 = Ada (RTX 4090, L40S), 86 = Ampere, 90 = Hopper
-python tools/check.py --quick        # TYK2: every check and the speed, about 4 minutes
-python tools/check.py                # TYK2, DHFR and BACE, about 30 minutes
+python tools/check.py --quick        # TYK2: every check and the speed, about 2 minutes
+python tools/check.py                # TYK2, DHFR and BACE, about 11 minutes
 ```
 
 `check.py` builds each test System with OpenMM, runs the engine and OpenMM on it, and prints PASS or FAIL per check:
