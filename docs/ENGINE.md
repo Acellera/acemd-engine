@@ -119,9 +119,9 @@ If no complete plan fits, the non-owner path is used. `ACEMD_BONDED_OWNER=0` dis
 
 ### Compact C2 switch for ordinary Lennard-Jones pairs
 
-On the validated 7.5–9 Å switching path (orthorhombic BCC PME with at least 80% of the sum of squared charges in
-neutral rigid three-site waters), the engine may shorten the ordinary LJ support, currently to 8.4 Å. It leaves
-established fastmode and explicit OpenMM switching unchanged. This optimization does not apply to CHARMM,
+On the switched LJ path (orthorhombic BCC PME, so cutoffs up to 9 Å, with at least 80% of the sum of squared charges
+in neutral rigid three-site waters), the engine may shorten the ordinary LJ support by 40 % of the switch width (to
+8.4 Å for a 7.5–9 Å switch). It leaves established fastmode and explicit OpenMM switching unchanged. This optimization does not apply to CHARMM,
 barostats, virtual sites, LJ-PME, or other untested force paths. Use `ACEMD_NO_C2_LJ=1` to disable it.
 
 With original switch width `w`, the candidate switch begins `w/30` before the original onset and ends `0.4w`
