@@ -40,13 +40,13 @@ numpy and scipy.
 ```bash
 CUDA_ARCHITECTURES=89 ./build.sh     # build/libacemd5.so; 89 = Ada (RTX 4090, L40S), 86 = Ampere, 90 = Hopper
 python tools/check.py --quick        # TYK2: every check and the speed, about 2 minutes
-python tools/check.py                # TYK2, DHFR, BACE and ApoA1, about 15 minutes
+python tools/check.py                # TYK2, DHFR, BACE and ApoA1, about 20 minutes
 ```
 
 `check.py` builds each test System with OpenMM, runs the engine and OpenMM on it, and prints PASS or FAIL per check:
 step-0 energies and forces against OpenMM in double precision with converged PME, the force the integrator actually
-applies over 12 steps, the NVT temperature, the NVE energy drift and fluctuation at 4 and 2 fs. It then times the
-engine.
+applies over 12 steps, the NVT temperature, the NVE energy drift and fluctuation at 4 and 2 fs. Those that integrate
+run in single precision, which is the one timed, and in mixed precision, the default. It then times the engine.
 
 **The number that counts for a contribution is the gain over the reference**, a tagged build that stays fixed while
 pull requests are merged (AGENTS.md, "The goal", names it and the gain of the current `main`). Keep a build of it

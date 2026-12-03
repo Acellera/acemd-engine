@@ -41,7 +41,9 @@ There is one rule: **the physics must be correct**, and correct is defined by me
 of allowed methods. Any algorithm, data layout or kernel is fair: a different long-range method, multiple time
 stepping, another integrator or constraint solver, as long as the measurements below hold. `tools/check.py` makes
 them all on your GPU. The reference is OpenMM running the same System in double precision with PME tolerance 1e-6, and
-where a limit is "OpenMM's default PME" it is measured in the same run with the same procedure.
+where a limit is "OpenMM's default PME" it is measured in the same run with the same procedure. The checks that
+integrate (applied force, NVT, NVE) run in single precision, the one that is timed, and in mixed precision, the
+engine's default: a path that runs only in one of them is checked there.
 
 | Check | Limit |
 |---|---|
@@ -94,7 +96,7 @@ issues, not in the fork's.
    you tried and what you measured: a negative result with its numbers saves the next person the experiment.
 5. Before opening a pull request, bring your branch up to the current `main` and run the full check against the
    reference, `python tools/check.py --baseline ../acemd-engine-reference/build/libacemd5.so` (TYK2, DHFR, BACE and
-   ApoA1, about 15 minutes on an L40S).
+   ApoA1, about 27 minutes on an L40S).
 
 **The number to report is the gain over the reference**: `--baseline` times your build and the reference build
 alternately on your GPU in one session and ends with the gain per system and its geometric mean over the four

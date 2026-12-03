@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check a build of the engine: is the physics still right, and how fast is it?  (AGENTS.md: the rule and its limits)
 
-    python tools/check.py                           # TYK2, DHFR, BACE and ApoA1: every check, 2.5 to 5 min each
+    python tools/check.py                           # TYK2, DHFR, BACE and ApoA1: every check, 2.5 to 8 min each
     python tools/check.py --quick                   # TYK2 only, shorter runs: about 2 minutes
     python tools/check.py --baseline /path/to/reference/build/libacemd5.so   # also the speed against another build
     python tools/check.py --speed-only --baseline ...   # the speed alone, while iterating (not for a pull request)
@@ -27,6 +27,8 @@ of OpenMM with its default PME (tolerance 5e-4), made here with the same procedu
             sees what a step-0 force cannot: multiple time stepping, stale lists, anything between kernel and integrator
   NVT       mean temperature within 1 K of 300 K
   NVE       energy drift within 0.02 kcal/mol/atom/ns and fluctuation within 0.002 kcal/mol/atom, at 4 fs and at 2 fs
+  The checks that integrate (applied, NVT, NVE) run in single precision, the one that is timed, and again in mixed
+  precision, the engine's default. Step 0 does not depend on the precision.
   speed     ns/day in NVT at 4 fs, single precision, from the engine's own clock over the output intervals of a run
             of about 10 s after its first interval (start-up and warm-up are not counted); with --openmm-speed also
             OpenMM single precision on the same GPU, for reference. No limit: it is what you are improving.
@@ -363,50 +365,59 @@ def physics(system, positions, box, quick):
     eF, eF_omm = tfa.relative_error(system, x0q, F, F_ref), tfa.relative_error(system, x0q, F_def, F_ref)
     say("force error, step 0", eF, eF_omm, eF <= eF_omm, "(OpenMM's default PME)")
 
-    # NVT, then from its last state: the applied force and NVE
+    # Step 0 is the same in both precisions (the force kernels read the same float positions; mixed precision only
+    # adds the low words the integrator uses). Everything that integrates runs in single precision, the one that is
+    # timed, and in mixed precision, the engine's default.
     nvt = 25_000 if quick else 100_000
-    st, _ = engine_run(system, x0, box, os.path.join(tmp, "nvt"), {"run": nvt, "thermostat": True, "trajectoryperiod": 500,
-                                                                  "timestep": 4.0, "velocities": T})
-    temps = np.array([r["Temperature (K)"] for r in read_csv(os.path.join(tmp, "nvt"))])
-    t_mean = float(temps[len(temps) // 5:].mean())
-    say("NVT temperature, K", t_mean, T, abs(t_mean - T) <= LIMITS["temperature"], f"+- {LIMITS['temperature']}")
-    mark("NVT")
-    pos, vel = st[0], st[1]
+    for prec in ("single", "mixed"):
+        # NVT, then from its last state: the applied force and NVE
+        st, _ = engine_run(system, x0, box, os.path.join(tmp, f"nvt-{prec}"),
+                           {"run": nvt, "thermostat": True, "trajectoryperiod": 500, "timestep": 4.0,
+                            "velocities": T}, prec)
+        temps = np.array([r["Temperature (K)"] for r in read_csv(os.path.join(tmp, f"nvt-{prec}"))])
+        t_mean = float(temps[len(temps) // 5:].mean())
+        say(f"NVT temperature, K, {prec}", t_mean, T, abs(t_mean - T) <= LIMITS["temperature"],
+            f"+- {LIMITS['temperature']}")
+        mark(f"NVT {prec}")
+        pos, vel = st[0], st[1]
 
-    def frames_engine():
-        w = os.path.join(tmp, "applied")
-        engine_run(system, pos, box, w, {"run": 16, "thermostat": False, "trajectoryperiod": 1, "stepzero": True,
-                                         "trajectoryfile": "applied.dcd", "timestep": 4.0}, velocities=vel)
-        f = read_dcd(os.path.join(w, "applied.dcd"))[-(WINDOW + 1):]
-        return pos + (f - pos) - L * np.round((f - pos) / L)
+        def frames_engine():
+            w = os.path.join(tmp, f"applied-{prec}")
+            engine_run(system, pos, box, w, {"run": 16, "thermostat": False, "trajectoryperiod": 1, "stepzero": True,
+                                             "trajectoryfile": "applied.dcd", "timestep": 4.0}, prec, velocities=vel)
+            f = read_dcd(os.path.join(w, "applied.dcd"))[-(WINDOW + 1):]
+            return pos + (f - pos) - L * np.round((f - pos) / L)
 
-    def frames_openmm():
-        integ = mm.VerletIntegrator(0.004)
-        integ.setConstraintTolerance(1e-6)
-        _, ctx = openmm_context(system, "mixed", integrator=integ)
-        ctx.setPositions(pos * 0.1)
-        ctx.setVelocities(vel / AKMA)
-        out = [pos]
-        for _ in range(16):
-            integ.step(1)
-            out.append(ctx.getState(getPositions=True).getPositions(asNumpy=True).value_in_unit(u.angstrom))
-        return np.array(out)[-(WINDOW + 1):]
+        def frames_openmm():
+            integ = mm.VerletIntegrator(0.004)
+            integ.setConstraintTolerance(1e-6)
+            _, ctx = openmm_context(system, "mixed", integrator=integ)
+            ctx.setPositions(pos * 0.1)
+            ctx.setVelocities(vel / AKMA)
+            out = [pos]
+            for _ in range(16):
+                integ.step(1)
+                out.append(ctx.getState(getPositions=True).getPositions(asNumpy=True).value_in_unit(u.angstrom))
+            return np.array(out)[-(WINDOW + 1):]
 
-    fr = [frames_engine(), frames_openmm()]
-    mark("applied: trajectories")
-    eA = [applied_error(f, forces_at(c_ref, f[1:-1]), mass, group, L, 4.0) for f in fr]
-    mark("applied: OpenMM reference forces")
-    say("force error, applied over 12 steps", eA[0], eA[1], eA[0] <= eA[1], "(OpenMM's default PME)")
+        fr = [frames_engine(), frames_openmm()]
+        mark(f"applied {prec}: trajectories")
+        eA = [applied_error(f, forces_at(c_ref, f[1:-1]), mass, group, L, 4.0) for f in fr]
+        mark(f"applied {prec}: OpenMM reference forces")
+        say(f"force error, applied, {prec}", eA[0], eA[1], eA[0] <= eA[1], "(OpenMM's default PME)")
 
-    for dt, ns in ((4.0, 0.5 if quick else 2.0), (2.0, 0.25 if quick else 1.0)):
-        steps = int(round(ns * 1e6 / dt))
-        w = os.path.join(tmp, f"nve{dt:g}")
-        engine_run(system, pos, box, w, {"run": steps, "thermostat": False, "trajectoryperiod": max(1, steps // 250),
-                                         "timestep": dt}, velocities=vel)
-        d, fl = drift(read_csv(w), n, dt)
-        say(f"NVE drift, {dt:g} fs, {ns:g} ns", d, LIMITS["drift"], abs(d) <= LIMITS["drift"], "kcal/mol/atom/ns")
-        say(f"NVE fluctuation, {dt:g} fs", fl, LIMITS["fluctuation"], fl <= LIMITS["fluctuation"], "kcal/mol/atom")
-        mark(f"NVE {dt:g} fs")
+        for dt, ns in ((4.0, 0.5 if quick else 2.0), (2.0, 0.25 if quick else 1.0)):
+            steps = int(round(ns * 1e6 / dt))
+            w = os.path.join(tmp, f"nve{dt:g}-{prec}")
+            engine_run(system, pos, box, w, {"run": steps, "thermostat": False,
+                                             "trajectoryperiod": max(1, steps // 250), "timestep": dt}, prec,
+                       velocities=vel)
+            d, fl = drift(read_csv(w), n, dt)
+            say(f"NVE drift, {dt:g} fs, {ns:g} ns, {prec}", d, LIMITS["drift"], abs(d) <= LIMITS["drift"],
+                "kcal/mol/atom/ns")
+            say(f"NVE fluctuation, {dt:g} fs, {prec}", fl, LIMITS["fluctuation"], fl <= LIMITS["fluctuation"],
+                "kcal/mol/atom")
+            mark(f"NVE {dt:g} fs {prec}")
     return checks
 
 
