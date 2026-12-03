@@ -5,6 +5,7 @@
 #include "pme.hpp"
 #include "fft_packed.cuh"
 #include "fft_bcc.cuh"
+#include "fft_bcc_mixed.cuh"
 #include "fft_bcc_simt.cuh"
 
 #include <cstdlib>
@@ -363,7 +364,32 @@ __global__ void __launch_bounds__(SPREAD_BLOCK) esp_spread_kernel(CellView cv, i
   }
 }
 
+template<int N> __device__ __forceinline__ int bcc_grid_wrap(int i) {
+  if constexpr (!(N&(N-1))) return i&(N-1);
+  else return wrap_index(i,N);
+}
+
 #include "bcc_spread_tuned.cuh"
+#include "bcc_spread_flex.cuh"
+
+// Every supported tile is large enough for the conservative scatter bound.
+// Use the generic SI implementation when the brick exceeds those tiles.
+template<int N,int G> static bool launch_larger_bcc_spread(int T,int b,CellView cv,float3 gs,float3 m,float* q,
+                                                           const int* rebuild,cudaStream_t s) {
+  if (T<=10) bcc_spread_si4<G,false,N,10><<<2*b,128,0,s>>>(cv,gs,m,q,rebuild);
+  else if (T==11) bcc_spread_si4<G,false,N,11><<<2*b,128,0,s>>>(cv,gs,m,q,rebuild);
+  else if (T==12) bcc_spread_si4<G,false,N,12><<<2*b,128,0,s>>>(cv,gs,m,q,rebuild);
+  else if (T==13) bcc_spread_si4<G,false,N,13><<<2*b,128,0,s>>>(cv,gs,m,q,rebuild);
+  else return false;
+  return true;
+}
+
+template<int N> static bool launch_larger_bcc_spread(int T,int b,CellView cv,float3 gs,float3 m,float* q,
+                                                    const int* rebuild,bool on,cudaStream_t s) {
+  if (!rebuild) return launch_larger_bcc_spread<N,0>(T,b,cv,gs,m,q,nullptr,s);
+  if (on) return launch_larger_bcc_spread<N,1>(T,b,cv,gs,m,q,rebuild,s);
+  return launch_larger_bcc_spread<N,-1>(T,b,cv,gs,m,q,rebuild,s);
+}
 
 // One thread per atom: interpolate the force from the convolved grid.
 template <int P, bool POW2 = false>
@@ -480,7 +506,18 @@ __global__ void __launch_bounds__(BLOCK, 512/BLOCK) esp_force_brick_kernel(CellV
   }
 }
 #include "bcc_assignment.cuh"
+
+template<int N> static void launch_larger_bcc_gather(int T,int b,CellView cv,float3 gs,float3 m,const float* q,float scal,
+                                                    float3* force,int n,cudaStream_t s) {
+  if (std::getenv("ACEMD_NO_CACHED_GATHER")) T=100;
+  if (T<=10) bcc_gather_kernel<256,true,4,true,true,false,N,10><<<b,256,0,s>>>(cv,gs,q,scal,force,n,m);
+  else if (T==11) bcc_gather_kernel<256,true,4,true,true,false,N,11><<<b,256,0,s>>>(cv,gs,q,scal,force,n,m);
+  else if (T==12) bcc_gather_kernel<256,true,4,true,true,false,N,12><<<b,256,0,s>>>(cv,gs,q,scal,force,n,m);
+  else if (T==13) bcc_gather_kernel<256,true,4,true,true,false,N,13><<<b,256,0,s>>>(cv,gs,q,scal,force,n,m);
+  else bcc_gather_kernel<256,true,4,true,false,false,N><<<b,256,0,s>>>(cv,gs,q,scal,force,n,m);
+}
 #include "bcc_gather_box.cuh"
+#include "bcc_gather_launch_plan.cuh"
 #include "bcc_gather_box_probe.cuh"
 
 // 5. PmeKSpace_compute_energy_kernel: block (k1, k2), thread k3 <= K3/2
@@ -594,6 +631,41 @@ std::vector<float> bspline_moduli(int K) {
 
 }  // namespace
 
+template<int N,int T,int BX,int BY,int TX,int TY,bool Paired>
+bool Pme::planned_gather(int key, CellView cv, float3 gs, float3 margin, const float* q,
+                         float scal, float3* force, bool withEnergy,cudaStream_t s) {
+  constexpr int B=256,BZ=2;
+  static_assert(BX*BY*BZ<=12 && TX<=N && TY<=N && T<=N);
+  // Square shapes inherit spread_geometry's coverage certificate. Keep the
+  // rectangular gather's per-axis certificate, including for fallback.
+  if constexpr(BX!=2 || BY!=2) {
+    if (gather_extent(cv.nc.x,BX,margin.x)>TX || gather_extent(cv.nc.y,BY,margin.y)>TY ||
+        gather_extent(cv.nc.z,BZ,margin.z)>T) return false;
+  }
+  const int b=((cv.nc.x+BX-1)/BX)*((cv.nc.y+BY-1)/BY)*((cv.nc.z+BZ-1)/BZ);
+  // The first force/energy evaluation is uncaptured. Only immutable cell IDs
+  // and origins are recorded; rebuilds change counts and mapping, not this plan.
+  if(!gatherPlan_.size() && withEnergy) {
+    gatherPlan_.resize(b);
+    gatherPlanCells_=cv.nc;
+    gatherPlanMargin_=margin;
+    gatherPlanKey_=key;
+    bcc_build_gather_plan<BX,BY,BZ,N><<<blocks_for(b,128),128,0,s>>>(cv.nc,margin,b,gatherPlan_.data());
+    CUDA_CHECK_LAUNCH();
+    log_printf("# SI4 staged gather plan n=%d brick=%dx%dx%d tile=%dx%dx%d paired=%d (async z-pair copy)\n",
+               N,BX,BY,BZ,TX,TY,T,int(Paired));
+  }
+  // Setup steps and features requiring energy keep the inherited kernel.
+  // Debug configurations that change geometry cannot use this plan.
+  if(withEnergy || gatherPlan_.size()!=(size_t)b || key!=gatherPlanKey_ ||
+      cv.nc.x!=gatherPlanCells_.x || cv.nc.y!=gatherPlanCells_.y || cv.nc.z!=gatherPlanCells_.z ||
+      margin.x!=gatherPlanMargin_.x || margin.y!=gatherPlanMargin_.y || margin.z!=gatherPlanMargin_.z) return false;
+  const BccGatherPlan* p=gatherPlan_.data();
+  bcc_gather_launch_plan<B,Paired,BX,BY,BZ,TX,TY,T,N><<<b,B,0,s>>>(cv,gs,q,scal,force,n_,p);
+  CUDA_CHECK_LAUNCH();
+  return true;
+}
+
 double ewald_coefficient(double cutoff, double tolerance) {
   double a = 1.0;
   while (std::erfc(a * cutoff) / cutoff >= tolerance) a *= 2.0;
@@ -642,7 +714,7 @@ static std::vector<float4> bcc_blend(const std::vector<float>& plus, const std::
 }
 
 Pme::Pme(const std::vector<double>& charge, std::array<int, 3> grid, double alpha, const std::array<double, 3>& box,
-         const EspSplit* esp)
+         const EspSplit* esp, bool flexSpread, bool allowGatherPlan)
     : n_((int)charge.size()), K_(grid), dim3_(2 * (grid[2] / 2 + 1)), alpha_(alpha) {
   if (K_[2] > kMaxK3) fail("PME grid z dimension %d exceeds %d", K_[2], kMaxK3);
   for (int d = 0; d < 3; ++d)
@@ -719,7 +791,19 @@ Pme::Pme(const std::vector<double>& charge, std::array<int, 3> grid, double alph
     else if(!std::getenv("ACEMD_BCC_GATHER")) bccGatherBox_=-1;
     bccGatherProbe_=std::getenv("ACEMD_BCC_GATHER_PROBE")!=nullptr;
     if(const char* mode=std::getenv("ACEMD_BCC_SPREAD")) bccSpread_=std::atoi(mode);
-    else if (bccSI_ && espP_ == 4) bccSpread_ = 3;
+    else if (bccSI_ && espP_ == 4) {
+      bccSpread_ = 3;
+      flexSpread_ = flexSpread;
+      if (allowGatherPlan && flexSpread_ && !bccGatherProbe_ &&
+          !std::getenv("ACEMD_NO_GATHER_PLAN") && !std::getenv("ACEMD_NO_CACHED_GATHER") &&
+          !std::getenv("ACEMD_BCC_GATHER_BOX") && !std::getenv("ACEMD_BCC_GATHER")) {
+        int device=0, major=0, minor=0;
+        CUDA_CHECK(cudaGetDevice(&device));
+        CUDA_CHECK(cudaDeviceGetAttribute(&major,cudaDevAttrComputeCapabilityMajor,device));
+        CUDA_CHECK(cudaDeviceGetAttribute(&minor,cudaDevAttrComputeCapabilityMinor,device));
+        gatherPlanEnabled_ = major==8 && minor==9;  // measured on Ada
+      }
+    }
     if (N==32) {
       const char* mode=std::getenv("ACEMD_BCC_FFT");
       bccFFT_ = mode ? std::atoi(mode) : 2;
@@ -728,6 +812,20 @@ Pme::Pme(const std::vector<double>& charge, std::array<int, 3> grid, double alph
         packedScratch_.resize(32*32*32);
         packedRoots_.upload(packedmesh::make_roots(32));
         bccPackedGreen_.upload(bccmesh::prepare(blend));
+      }
+    } else if (N==40 || N==48) {
+      const char* mode=std::getenv("ACEMD_BCC_FFT");
+      bccFFT_= (!mode || std::atoi(mode)!=0) ? 10 : 0;
+      if (bccFFT_) {
+        packedScratch_.resize(N*N*N);
+#define BCC_MIXED_SETUP(R,S) do { \
+  packedRoots_.upload(bccmixed::make_roots<R,S>()); \
+  packedTasks_.upload(bccmixed::make_tasks<R,S,S>()); \
+  bccPackedGreen_.upload(bccmixed::prepare<R,S>(blend)); \
+} while (0)
+        if (N==40) BCC_MIXED_SETUP(5,8);
+        else BCC_MIXED_SETUP(3,16);
+#undef BCC_MIXED_SETUP
       }
     }
   } else {
@@ -779,10 +877,12 @@ static int spread_geometry(const CellView& cv, const Box& box, int3 K, int P,
 }
 
 bool Pme::supports_guarded_spread(const CellView& cv, const Box& box) const {
-  if (!bcc_ || !bccSI_ || espP_!=4 || bccSpread_!=3 || SPREAD_BRICK!=2 || !SPREAD_CONST_GRID ||
-      K_[0]!=32 || K_[1]!=32 || K_[2]!=32) return false;
+  if (!bcc_ || !bccSI_ || espP_!=4 || bccSpread_!=3 || SPREAD_BRICK!=2 || !SPREAD_CONST_GRID) return false;
+  const int N=K_[0];
   float3 gs, margin;
-  return spread_geometry(cv, box, make_int3(32,32,32), espP_, gs, margin)==10;
+  const int t=spread_geometry(cv, box, make_int3(N,N,N), espP_, gs, margin);
+  if (N==32) return t==10 || (flexSpread_ && !dispOn_ && t<=12);
+  return (N==40 || N==48) && t<=13;
 }
 
 bool Pme::supports_dispersion() const {
@@ -862,10 +962,28 @@ void Pme::spread(const CellView& cv, const Box& box, cudaStream_t s, bool gridCl
       // Deforming retained pair anchors are included in both cosets' tile bound.
       float* q=qarr_.data();const int n=K.x*K.y*dim3_;
       if(bccSI_) {
-        if(!grid32) fail("exact-moment BCC requires a 32-cubed lattice");
+        if (K.x!=32 && espP_==4 && SPREAD_BRICK==2) {
+          bool specialized=false;
+          if (bccSpread_==3) {
+            if (K.x==40) specialized=launch_larger_bcc_spread<40>(espTile_,nBlocks,cv,gs,margin,q,rebuild,onRebuild,s);
+            if (K.x==48) specialized=launch_larger_bcc_spread<48>(espTile_,nBlocks,cv,gs,margin,q,rebuild,onRebuild,s);
+          }
+          if (!specialized) {
+            if (rebuild) fail("unsupported guarded spread geometry");
+            esp_spread_kernel<4,0,0,2,true><<<2*nBlocks,SPREAD_BLOCK,smem,s>>>(cv,BR,gs,K,espTile_,dim3_,margin,q);
+          }
+          CUDA_CHECK_LAUNCH();
+          return;
+        }
+        if(!grid32) fail("unsupported exact-moment BCC geometry");
 #define BCC_SCATTER(P,T,MODE,GRID) esp_spread_kernel<P,T,32,MODE,true><<<GRID,SPREAD_BLOCK,smem,s>>>(cv,BR,gs,K,espTile_,dim3_,margin,q)
 #define BCC_SCATTER_SELECT(P,T) do { if(bccSpread_==1) BCC_SCATTER(P,T,1,dim3(nBlocks,2)); else BCC_SCATTER(P,T,2,2*nBlocks); } while(0)
-        if (espP_==4 && espTile_==10 && SPREAD_BRICK==2 && bccSpread_==3) {
+        if (espP_==4 && espTile_!=10 && espTile_<=12 && SPREAD_BRICK==2 && flexSpread_ && !dispOn_) {
+          // Keep the original fixed-point sums; rotate the update order to
+          // reduce shared-bank conflicts when atoms have nearby stencils.
+          if (espTile_<=9) launch_spread_flex<128,9,1,true>(cv,gs,margin,nBlocks,q,rebuild,onRebuild,s);
+          else launch_spread_flex<128,12,1,true>(cv,gs,margin,nBlocks,q,rebuild,onRebuild,s);
+        } else if (espP_==4 && espTile_==10 && SPREAD_BRICK==2 && bccSpread_==3) {
           if (dispOn_) {
             float* qd=qarrD_.data();const float* cd=coefD_.data();
             if (!rebuild) bcc_spread_si4<0,true><<<2*nBlocks,128,0,s>>>(cv,gs,margin,q,nullptr,qd,cd);
@@ -934,7 +1052,11 @@ void Pme::finish(const CellView& cv, const Box& box, float3* force, bool withFor
   const bool bccfast=withForce && !withEnergy && bccFFT_;
   if(bccfast) {
 #define BCC_FFT(BS,B,SHFL) bccmesh::convolve<BS,B,SHFL>(qarr_.data(),dim3_,packedScratch_.data(),bccPackedGreen_.data(),packedRoots_.data(),s)
-    if(bccFFT_==1) BCC_FFT(256,4,false);
+#define BCC_MIXED(R,S,BS,D) bccmixed::convolve<R,S,BS,D>(qarr_.data(),dim3_,packedScratch_.data(),bccPackedGreen_.data(),packedRoots_.data(),packedTasks_.data(),(int)packedTasks_.size(),s)
+    if(K.x==40) BCC_MIXED(5,8,320,1);
+    else if(K.x==48) BCC_MIXED(3,16,384,2);
+    else if(bccFFT_==1) BCC_FFT(256,4,false);
+#undef BCC_MIXED
     else if(bccFFT_==2) BCC_FFT(512,4,false);
     else if(bccFFT_==3) BCC_FFT(512,8,false);
     else if(bccFFT_==4) BCC_FFT(256,8,false);
@@ -990,7 +1112,21 @@ void Pme::finish(const CellView& cv, const Box& box, float3* force, bool withFor
                                       cv.maxDisplacement*gs.z+8*1.192092896e-7f*K.z);
       float* q=qarr_.data();const int n=K.x*K.y*dim3_;const float scal=0.5f*forceScale;
       if(bccSI_) {
-        if(K.x!=32 || K.y!=32 || K.z!=32 || SPREAD_BRICK!=2) fail("exact-moment BCC requires the 32-cubed two-cell gather");
+        if (K.x!=32 && espP_==4 && SPREAD_BRICK==2) {
+          if(gatherPlanEnabled_ && !dispOn_) {
+            const int t=std::max(10,espTile_);
+#define PLANW(N,T) (t==T && planned_gather<N,T,2,2,T,T,true>(N*100+T,cv,gs,margin,q,scal,force,withEnergy,s))
+            if(K.x==40 && (PLANW(40,10) || PLANW(40,11) || PLANW(40,12) || PLANW(40,13))) return;
+            if(K.x==48 && (PLANW(48,10) || PLANW(48,11) || PLANW(48,12) || PLANW(48,13))) return;
+#undef PLANW
+          }
+          if (K.x==40) launch_larger_bcc_gather<40>(espTile_,b,cv,gs,margin,q,scal,force,n_,s);
+          else if (K.x==48) launch_larger_bcc_gather<48>(espTile_,b,cv,gs,margin,q,scal,force,n_,s);
+          else fail("unsupported exact-moment BCC gather geometry");
+          CUDA_CHECK_LAUNCH();
+          return;
+        }
+        if(K.x!=32 || K.y!=32 || K.z!=32 || SPREAD_BRICK!=2) fail("exact-moment BCC requires the two-cell gather");
         if(espP_==4 && espTile_<=10 && bccGatherProbe_) {
           cudaStreamCaptureStatus status;
           CUDA_CHECK(cudaStreamIsCapturing(s,&status));
@@ -1004,8 +1140,30 @@ void Pme::finish(const CellView& cv, const Box& box, float3* force, bool withFor
           if(bccGatherBox_>0 && !std::getenv("ACEMD_NO_CACHED_GATHER"))
             log_printf("# SI4 exact rectangular gather plan %d\n",bccGatherBox_);
         }
+        if(gatherPlanEnabled_ && !dispOn_ && espP_==4) {
+#define PLAN32(T,BX,BY,TX,TY,Paired,key) planned_gather<32,T,BX,BY,TX,TY,Paired>(key,cv,gs,margin,q,scal,force,withEnergy,s)
+          if(bccGatherBox_==21 && PLAN32(10,3,2,12,9,false,21)) return;
+          if(bccGatherBox_==31 && PLAN32(10,2,3,9,12,false,31)) return;
+          if(bccGatherBox_==0) {
+            if(espTile_<=10 && PLAN32(10,2,2,10,10,true,10)) return;
+            if(espTile_==11 && PLAN32(11,2,2,11,11,false,11)) return;
+            if(espTile_==12 && PLAN32(12,2,2,12,12,false,12)) return;
+          }
+#undef PLAN32
+        }
         if(espP_==4 && bccGatherBox_>0 && !std::getenv("ACEMD_NO_CACHED_GATHER") &&
            launch_gather_box(bccGatherBox_,cv,gs,margin,q,scal,force,n_,s)) return;
+        // If the nominal ten-point cache is too small, extend it with the same
+        // coverage certificate used by the scatter. One thread can process both
+        // cosets, so each warp loads positions once and each CTA has 256 ranks.
+        if (espP_==4 && flexSpread_ && espTile_>10 && espTile_<=12 && !dispOn_ &&
+            !std::getenv("ACEMD_NO_CACHED_GATHER") && !std::getenv("ACEMD_BCC_GATHER") &&
+            !std::getenv("ACEMD_BCC_GATHER_BOX")) {
+          if (espTile_==11)
+            bcc_gather_box<256,false,2,2,2,11,11,11><<<b,256,0,s>>>(cv,gs,q,scal,force,n_,margin);
+          else bcc_gather_box<256,false,2,2,2,12,12,12><<<b,256,0,s>>>(cv,gs,q,scal,force,n_,margin);
+          return;
+        }
 #define SI_GATHER(P,BLOCK,PAIR) bcc_gather_kernel<BLOCK,PAIR,P,true><<<b,BLOCK,0,s>>>(cv,gs,q,scal,force,n_,margin)
 #define SI_GATHER_UNCACHED(P) bcc_gather_kernel<256,true,P,true,false><<<b,256,0,s>>>(cv,gs,q,scal,force,n_,margin)
 #define SI_GATHER_PICK(P) do { if(espTile_>10 || std::getenv("ACEMD_NO_CACHED_GATHER")) SI_GATHER_UNCACHED(P); else if(bccGather_==1) SI_GATHER(P,128,true); else if(bccGather_==2) SI_GATHER(P,128,false); else if(bccGather_==4) SI_GATHER(P,64,false); else if(bccGather_==5) SI_GATHER(P,256,false); else SI_GATHER(P,256,true); } while(0)

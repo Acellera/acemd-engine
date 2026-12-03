@@ -3,6 +3,7 @@
 
 #include "cuda_util.cuh"
 #include "topology.hpp"
+#include "nonbonded.hpp"
 
 namespace acemd {
 
@@ -14,8 +15,12 @@ class BondedForces {
  public:
   BondedForces(int natoms, const std::vector<Bond>& bonds, const std::vector<Angle>& angles,
                const std::vector<Dihedral>& dihedrals);
+  // Setup only for fixed-box BCC with a viable sparse correction list.
+  void prepare_tiles(const int* activeCorrections, int nActive);
+  bool fuses_corrections() const { return tiles_.size() != 0; }
   // Evaluates all bonded terms into their force slots (one launch).
-  void compute(const float4* pos, const Box& box, double* energy, bool withEnergy, cudaStream_t s);
+  void compute(const float4* pos, const Box& box, double* energy, bool withEnergy, cudaStream_t s,
+               const BccCorrectionsView& corr = {});
   // total = sum of each atom's bonded slots + nonbonded (+ pme if non-null).
   void sum_forces(ForceParts parts, cudaStream_t s);
   // order-independent (fixed-point) accumulation, for bit-reproducible runs
@@ -24,8 +29,9 @@ class BondedForces {
   void set_charmm(const Topology& top);
   // The same sum, done by the integrator's kick kernel.
   ForceParts force_parts(const float3* nonbonded, const float3* pme, float4* total,
-                         const int* nbSlot, int nbStride) const {
-    return {n_, slotCount_.data(), combined_.data(), nonbonded, pme, total, nbSlot, nbStride};
+                         const int* nbSlot, int nbStride, bool merged = false) const {
+    return {n_, merged ? fusedSlotCount_.data() : slotCount_.data(), combined_.data(),
+            nonbonded, pme, total, nbSlot, nbStride};
   }
 
  private:
@@ -40,6 +46,16 @@ class BondedForces {
   DeviceBuffer<int> slotCount_;         // per atom
   DeviceBuffer<float3> combined_;       // [maxSlots][natoms]
   DeviceBuffer<unsigned long long> fixed_;  // deterministic mode: 3 planes of fixed-point forces
+  int maxFanIn_=0;
+  float fixLimit_=0.f;
+  DeviceBuffer<int> fusedSlotCount_;
+  DeviceBuffer<int4> tiles_;
+  DeviceBuffer<int2> tileLocalTerms_, tilePosRange_;
+  DeviceBuffer<int> tilePosAtoms_;
+  DeviceBuffer<int4> tileEdgeTerms_;
+  DeviceBuffer<int2> tileEdges_;
+  int ownerWidth_ = 0;
+  DeviceBuffer<int> tileTerms_;
   bool charmm_ = false;
   int nub_ = 0, nimp_ = 0, ncmap_ = 0;
   DeviceBuffer<int2> ubAtoms_;

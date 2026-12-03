@@ -12,11 +12,10 @@
 namespace acemd {
 namespace {
 constexpr double pi = 3.14159265358979323846;
-constexpr int N = 32, H = N/2, D = H+1, M = 2;  // the 32^3 two-coset lattice
+constexpr int M = 2;  // alias sum radius in the two-coset fit
 constexpr int B = 8, Q = 64;
 using Vec = std::array<double,B>;
 using Mat = std::array<Vec,B>;
-using Axis = std::array<double,8*N+H+1>;
 
 // Gauss-Legendre integrator in [0,1]. Used only once at startup, never on particles.
 struct Quad {
@@ -40,8 +39,8 @@ struct Quad {
 
 double sinc(double x) {return std::fabs(x)<1e-8 ? 1-x*x/6 : std::sin(x)/x;}
 
-Axis window_intensity(const Quad& q, const float* c) {
-  Axis wt{};
+std::vector<double> window_intensity(const Quad& q, const float* c,int N) {
+  std::vector<double> wt(8*N+N/2+1);
   for (int a=0;a<Q;++a) {
     const double t=q.t[a], x=2*t-1, r=x*x, z=(1-r)*(1-r), v=c[0];
     const double s=.5*(v-t*(1-t))+z*(c[1]+r*c[3]);
@@ -232,21 +231,22 @@ double periodic_regular(const std::array<double,3>& box) {
   return alpha*(real-2/std::sqrt(pi))+pi/(a2*V)*(recip-1);
 }
 
-int octant(int x,int y,int z) {return (x*D+y)*D+z;}
 struct Mode {std::array<Vec,2> c{}; std::array<double,2> norm{};};
 }
 
-EspSplit make_bcc_ortho(const std::array<double,3>& box, double rc, double waterWeight, int order, double targetWater, double roh, double rhh, double squareRmsBudget) {
-  if (!(rc>0 && 2*rc<*std::min_element(box.begin(), box.end()) && waterWeight>=0 && waterWeight<=1 &&
+EspSplit make_bcc_ortho(const std::array<double,3>& box, double rc, double waterWeight, int order, double targetWater, double roh, double rhh, double squareRmsBudget, int N) {
+  if (!(N>0 && N<=64 && N%2==0 && rc>0 && 2*rc<*std::min_element(box.begin(), box.end()) && waterWeight>=0 && waterWeight<=1 &&
         targetWater>=0 && targetWater<=1 &&
         (order==1 || order==2))) throw std::invalid_argument("invalid orthorhombic BCC fit parameters");
+  const int H=N/2, D=H+1;
+  const auto octant=[D](int x,int y,int z) {return (x*D+y)*D+z;};
   const Quad q;
   // Dimensionless C1 moment-exact window trained on a family of analytic
   // solvent structure factors (tools/si_fit_family.py --ratio 2.4). No atomic
   // snapshots; this kernel is evaluated for the actual physical box below.
   constexpr float solventShape[]={.36671100225322f,-.0092870629087298f,.0047363463727301f,.0040502984581905f,.0011180515832606f};
   const auto* shape=solventShape;
-  const auto wt=window_intensity(q,shape);
+  const auto wt=window_intensity(q,shape,N);
   const double volume=box[0]*box[1]*box[2], gf=4*pi/volume;
   const double steps[3]={2*pi/box[0], 2*pi/box[1], 2*pi/box[2]};
   Mat obj{};
@@ -320,7 +320,7 @@ EspSplit make_bcc_ortho(const std::array<double,3>& box, double rc, double water
   // Infinite-frequency phase average converges rapidly for the C1 assignment.
   // Nyquist reflection swaps the two branches for odd numbers of wrapped axes,
   // so use the same symmetry as the solver's blend when computing the diagonal.
-  std::array<double,N> even{}, odd{};
+  std::vector<double> even(N), odd(N);
   for (int x=0;x<N;++x) for (int i=-8;i<=8;++i) {
     const int k=(x<=H?x:x-N)+N*i;
     ((i&1)?odd:even)[x]+=wt[std::abs(k)];

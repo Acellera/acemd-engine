@@ -2,15 +2,22 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <map>
+#include <limits>
 #include <array>
 
 #include "fixed_point.cuh"
+#include "bonded_correction.cuh"
 
 namespace acemd {
 namespace {
 
 constexpr int kThreads = 128;
+constexpr int kOwnerTile = 64;
+constexpr int kPositionOwnerTile = 32;
+constexpr int kEdgeOwnerTile = 16;
+constexpr int kGeometryCapacity = 128; // Local atoms, or edges with one direction bit each.
 
 // Each term adds its forces to the atoms' bonded force with float atomics (one entry per atom).
 // ACEMD wrote one slot per (term, atom) and summed the slots per atom; for protein atoms with up
@@ -32,35 +39,104 @@ __device__ __forceinline__ void put(float3* combined, int n, int, int atom, floa
   atomicAdd(p+2*n+atom, F.z);
 }
 
-__device__ __forceinline__ float bond_term(int t, const int2* __restrict__ atoms, const int2* __restrict__ slots,
-                                           const float2* __restrict__ prm, const float4* __restrict__ pos, Box box,
-                                           float3* combined, int n) {
+template<int Tile, int Fix=0, bool Local=false>
+struct BondSink {
+  float3* dest;
+  int n, base;
+  int* coarse;
+  int* fine;
+  float fixLimit;
+
+  static constexpr float scale = 4096.f;
+  static constexpr float fineScale = 16777216.f;
+
+  __device__ __forceinline__ void add(int slot, int atom, float3 f) const {
+    if constexpr (Tile == 0) {
+      put(dest, n, slot, atom, f);
+    } else {
+      const unsigned a = unsigned(Local ? atom : atom - base);
+      if (a < Tile) {
+        if constexpr (Fix) {
+          if (fabsf(f.x) < fixLimit && fabsf(f.y) < fixLimit && fabsf(f.z) < fixLimit) {
+            const int x=__float2int_rn(f.x*scale), y=__float2int_rn(f.y*scale), z=__float2int_rn(f.z*scale);
+            atomicAdd(coarse+a,x); atomicAdd(coarse+Tile+a,y); atomicAdd(coarse+2*Tile+a,z);
+            {
+              // The residual uses the nearest coarse point; its scaled magnitude never
+              // exceeds 2048, so even 4096 terms in a tile fit with ample headroom.
+              atomicAdd(fine+a,__float2int_rn(fmaf(float(x),-1.f/scale,f.x)*fineScale));
+              atomicAdd(fine+Tile+a,__float2int_rn(fmaf(float(y),-1.f/scale,f.y)*fineScale));
+              atomicAdd(fine+2*Tile+a,__float2int_rn(fmaf(float(z),-1.f/scale,f.z)*fineScale));
+            }
+            return;
+          }
+        }
+        // Keep large or nonfinite contributions on the floating-point path.
+        float* p = reinterpret_cast<float*>(dest);
+        atomicAdd(p + a, f.x);
+        atomicAdd(p + Tile + a, f.y);
+        atomicAdd(p + 2 * Tile + a, f.z);
+      }
+    }
+  }
+
+  __device__ __forceinline__ float3 image(float3 d, Box b) const {
+    if constexpr (Tile != 0) b.tri = 0;
+    return min_image(d, b);
+  }
+};
+
+// Every entry is the wrapped displacement of its canonical atom pair, and
+// the displacement's squared norm. rintf and round-to-nearest arithmetic
+// preserve its negative for the reverse pair (up to signed zeros).
+__device__ __forceinline__ float4 edge_value(const float4* cache, unsigned id) {
+  float4 e=cache[id & (kGeometryCapacity - 1)];
+  if (id & kGeometryCapacity) { e.x=-e.x; e.y=-e.y; e.z=-e.z; }
+  return e;
+}
+
+template<bool Edge, class Sink>
+__device__ __forceinline__ float4 eval_edge(const float4* pos, int i, int j, const Box& box,
+                                           const Sink& sink, unsigned id) {
+  if constexpr (Edge) return edge_value(pos,id);
+  const float3 d=sink.image(sub(pos[i],pos[j]),box);
+  return make_float4(d.x,d.y,d.z,dot(d,d));
+}
+
+template<bool Edge=false, int Tile, int Fix, bool Local>
+__device__ __forceinline__ float bond_eval(int2 a, int2 sl, float2 p,
+                                           const float4* __restrict__ pos, Box box, BondSink<Tile,Fix,Local> sink,
+                                           unsigned edge=0) {
   float e;
   {
-    int2 a = atoms[t], sl = slots[t];
-    float2 p = prm[t];
-    float3 d = min_image(sub(pos[a.x], pos[a.y]), box);
-    float r = sqrtf(dot(d, d));
+    const float4 geom = eval_edge<Edge>(pos,a.x,a.y,box,sink,edge);
+    const float3 d = make_float3(geom.x,geom.y,geom.z);
+    float r = sqrtf(geom.w);
     float dr = r - p.y;
     float3 F = scale(d, -2.0f * p.x * dr / r);
-    put(combined, n, sl.x, a.x, F);
-    put(combined, n, sl.y, a.y, scale(F, -1.0f));
+    sink.add(sl.x, a.x, F);
+    sink.add(sl.y, a.y, scale(F, -1.0f));
     e = p.x * dr * dr;
   }
   return e;
 }
 
-__device__ __forceinline__ float angle_term(int t, const int4* __restrict__ atoms, const int4* __restrict__ slots,
-                                            const float2* __restrict__ prm, const float4* __restrict__ pos, Box box,
-                                            float3* combined, int n) {
+
+template<int Tile, int Fix>
+__device__ __forceinline__ float bond_term(int t, const int2* __restrict__ atoms, const int2* __restrict__ slots,
+                                           const float2* __restrict__ prm, const float4* __restrict__ pos, Box box,
+                                           BondSink<Tile,Fix> sink) {
+  return bond_eval(atoms[t], slots[t], prm[t], pos, box, sink);
+}
+template<bool Edge=false, int Tile, int Fix, bool Local>
+__device__ __forceinline__ float angle_eval(int4 a, int4 sl, float2 p,
+                                           const float4* __restrict__ pos, Box box, BondSink<Tile,Fix,Local> sink,
+                                           unsigned edge=0) {
   float e;
   {
-    int4 a = atoms[t], sl = slots[t];
-    float2 p = prm[t];
-    float4 pj = pos[a.y];
-    float3 rij = min_image(sub(pos[a.x], pj), box);
-    float3 rkj = min_image(sub(pos[a.z], pj), box);
-    float inv_ij = rsqrtf(dot(rij, rij)), inv_kj = rsqrtf(dot(rkj, rkj));
+    const float4 ij=eval_edge<Edge>(pos,a.x,a.y,box,sink,edge);
+    const float4 kj=eval_edge<Edge>(pos,a.z,a.y,box,sink,edge>>8);
+    const float3 rij=make_float3(ij.x,ij.y,ij.z), rkj=make_float3(kj.x,kj.y,kj.z);
+    float inv_ij = rsqrtf(ij.w), inv_kj = rsqrtf(kj.w);
     float c = fminf(fmaxf(dot(rij, rkj) * inv_ij * inv_kj, -1.0f), 1.0f);
     float theta = acosf(c);
     float dth = theta - p.y;
@@ -71,26 +147,33 @@ __device__ __forceinline__ float angle_term(int t, const int4* __restrict__ atom
     float3 Fk = make_float3(pref * (rij.x * inv_ij * inv_kj - c * rkj.x * inv_kj * inv_kj),
                             pref * (rij.y * inv_ij * inv_kj - c * rkj.y * inv_kj * inv_kj),
                             pref * (rij.z * inv_ij * inv_kj - c * rkj.z * inv_kj * inv_kj));
-    put(combined, n, sl.x, a.x, Fi);
-    put(combined, n, sl.z, a.z, Fk);
-    put(combined, n, sl.y, a.y, make_float3(-Fi.x - Fk.x, -Fi.y - Fk.y, -Fi.z - Fk.z));
+    sink.add(sl.x, a.x, Fi);
+    sink.add(sl.z, a.z, Fk);
+    sink.add(sl.y, a.y, make_float3(-Fi.x - Fk.x, -Fi.y - Fk.y, -Fi.z - Fk.z));
     e = p.x * dth * dth;
   }
   return e;
 }
 
-__device__ __forceinline__ float dihedral_term(int t, const int4* __restrict__ atoms,
-                                               const int4* __restrict__ slots, const float4* __restrict__ prm,
-                                               const int2* __restrict__ ranges, const float4* __restrict__ pos, Box box, float3* combined, int n) {
+
+template<int Tile, int Fix>
+__device__ __forceinline__ float angle_term(int t, const int4* __restrict__ atoms, const int4* __restrict__ slots,
+                                            const float2* __restrict__ prm, const float4* __restrict__ pos, Box box,
+                                            BondSink<Tile,Fix> sink) {
+  return angle_eval(atoms[t], slots[t], prm[t], pos, box, sink);
+}
+template<bool Edge=false, int Tile, int Fix, bool Local>
+__device__ __forceinline__ float dihedral_eval(int4 a, int4 sl, const float4* __restrict__ prm, int2 rg,
+                                           const float4* __restrict__ pos, Box box, BondSink<Tile,Fix,Local> sink,
+                                           unsigned edge=0) {
   float e;
   {
-    int4 a = atoms[t], sl = slots[t];
-    float4 pj = pos[a.y], pk = pos[a.z];
-    float3 rij = min_image(sub(pos[a.x], pj), box);
-    float3 rkj = min_image(sub(pk, pj), box);
-    float3 rkl = min_image(sub(pk, pos[a.w]), box);
+    const float4 ij=eval_edge<Edge>(pos,a.x,a.y,box,sink,edge);
+    const float4 kj=eval_edge<Edge>(pos,a.z,a.y,box,sink,edge>>8);
+    const float4 kl=eval_edge<Edge>(pos,a.z,a.w,box,sink,edge>>16);
+    const float3 rij=make_float3(ij.x,ij.y,ij.z), rkj=make_float3(kj.x,kj.y,kj.z), rkl=make_float3(kl.x,kl.y,kl.z);
     float3 mm = cross(rij, rkj), nn = cross(rkj, rkl);
-    float m2 = dot(mm, mm), n2 = dot(nn, nn), kj2 = dot(rkj, rkj);
+    float m2 = dot(mm, mm), n2 = dot(nn, nn), kj2 = kj.w;
     float nrkj = sqrtf(kj2);
     // Integer-period torsions can be evaluated directly on the unit circle, avoiding
     // atan2 followed by sin/cos. The host stores cos(phase), sin(phase) in y,w.
@@ -99,7 +182,6 @@ __device__ __forceinline__ float dihedral_term(int t, const int4* __restrict__ a
     const float sp = nrkj * dot(rij, nn) * invmn;
     float dEdphi = 0.0f;
     e = 0.0f;
-    const int2 rg = ranges[t];
     for (int t = rg.x; t < rg.y; ++t) {
       const float4 p = prm[t];
       const int period = (int)p.z;
@@ -118,14 +200,21 @@ __device__ __forceinline__ float dihedral_term(int t, const int4* __restrict__ a
     float3 fl = scale(nn, dEdphi * nrkj / n2);
     float pr = dot(rij, rkj) / kj2, qr = dot(rkl, rkj) / kj2;
     float3 sv = make_float3(pr * fi.x - qr * fl.x, pr * fi.y - qr * fl.y, pr * fi.z - qr * fl.z);
-    put(combined, n, sl.x, a.x, fi);
-    put(combined, n, sl.y, a.y, make_float3(sv.x - fi.x, sv.y - fi.y, sv.z - fi.z));
-    put(combined, n, sl.z, a.z, make_float3(-fl.x - sv.x, -fl.y - sv.y, -fl.z - sv.z));
-    put(combined, n, sl.w, a.w, fl);
+    sink.add(sl.x, a.x, fi);
+    sink.add(sl.y, a.y, make_float3(sv.x - fi.x, sv.y - fi.y, sv.z - fi.z));
+    sink.add(sl.z, a.z, make_float3(-fl.x - sv.x, -fl.y - sv.y, -fl.z - sv.z));
+    sink.add(sl.w, a.w, fl);
   }
   return e;
 }
 
+
+template<int Tile, int Fix>
+__device__ __forceinline__ float dihedral_term(int t, const int4* __restrict__ atoms,
+                                               const int4* __restrict__ slots, const float4* __restrict__ prm,
+                                               const int2* __restrict__ ranges, const float4* __restrict__ pos, Box box, BondSink<Tile,Fix> sink) {
+  return dihedral_eval(atoms[t], slots[t], prm, ranges[t], pos, box, sink);
+}
 struct Terms {
   const int2* bondAtoms; const int2* bondSlots; const float2* bondPrm;
   const int4* angleAtoms; const int4* angleSlots; const float2* anglePrm;
@@ -139,21 +228,103 @@ template <bool E>
 __global__ void bonded_kernel(Terms T, int angleBase, int dihedBase, int end, const float4* __restrict__ pos, Box box,
                               float3* combined, int n, double* energy) {
   int t = blockIdx.x * blockDim.x + threadIdx.x;
+  const BondSink<0> sink{combined, n, 0, nullptr, nullptr, 0.f};
   float e = 0.0f;
   int term = kEBond;
   if (t < angleBase) {
-    if (t < T.nb) e = bond_term(t, T.bondAtoms, T.bondSlots, T.bondPrm, pos, box, combined, n);
+    if (t < T.nb) e = bond_term(t, T.bondAtoms, T.bondSlots, T.bondPrm, pos, box, sink);
   } else if (t < dihedBase) {
     term = kEAngle;
     int k = t - angleBase;
-    if (k < T.na) e = angle_term(k, T.angleAtoms, T.angleSlots, T.anglePrm, pos, box, combined, n);
+    if (k < T.na) e = angle_term(k, T.angleAtoms, T.angleSlots, T.anglePrm, pos, box, sink);
   } else {
     term = kEDihedral;
     int k = t - dihedBase;
-    if (k < T.nd) e = dihedral_term(k, T.dihedAtoms, T.dihedSlots, T.dihedPrm, T.dihedRanges, pos, box, combined, n);
+    if (k < T.nd) e = dihedral_term(k, T.dihedAtoms, T.dihedSlots, T.dihedPrm, T.dihedRanges, pos, box, sink);
   }
   (void)end;
   if (E) warp_add_energy(energy + term, e);
+}
+
+// Each tile owns a disjoint set of destination atoms. A term is listed once
+// in each tile touched by one of its atoms; only that tile's forces are emitted.
+// Padding keeps every warp on one force law, including the heavier torsions.
+template<int Tile, bool Fix, int Cache=0>
+__global__ void bonded_tiles_kernel(Terms T, const int4* __restrict__ tiles, const int* __restrict__ list,
+                                    const float4* __restrict__ pos, Box box, float3* combined, int n,
+                                    BccCorrectionsView corr, float fixLimit,
+                                    const int2* __restrict__ localTerms, const int2* __restrict__ localRange,
+                                    const int* __restrict__ localAtoms,
+                                    const int4* __restrict__ edgeTerms, const int2* __restrict__ edges) {
+  __shared__ float4 ps[Cache ? kGeometryCapacity : 1];
+  __shared__ float f[3 * Tile];
+  __shared__ int q[Fix ? 3 * Tile : 1];
+  __shared__ int z[Fix ? 3 * Tile : 1];
+  const int4 meta = tiles[blockIdx.x];  // base atom, cumulative angle/dihedral/end indices
+  const int start = blockIdx.x ? tiles[blockIdx.x - 1].w : 0;
+  const int t = threadIdx.x;
+  const int a = meta.x + t;
+  if (t < Tile) {
+    f[t] = f[Tile + t] = f[2 * Tile + t] = 0.f;
+    if constexpr (Fix) q[t] = q[Tile+t] = q[2*Tile+t] = 0;
+    if constexpr (Fix) z[t] = z[Tile+t] = z[2*Tile+t] = 0;
+  }
+  if constexpr (Cache) {
+    const auto r = localRange[blockIdx.x];
+    for (int i=t; i<r.y; i+=blockDim.x) {
+      if constexpr (Cache==1) {
+        const int ia=localAtoms[r.x+i];
+        if (ia>=0) ps[i]=pos[ia];
+      } else {
+        Box ob=box; ob.tri=0;
+        const int2 ab=edges[r.x+i];
+        const float3 d=min_image(sub(pos[ab.x],pos[ab.y]),ob);
+        ps[i]=make_float4(d.x,d.y,d.z,dot(d,d));
+      }
+    }
+  }
+  __syncthreads();
+  const BondSink<Tile,Fix,(Cache!=0)> sink{reinterpret_cast<float3*>(f), n, meta.x,
+                              Fix ? q : nullptr, Fix ? z : nullptr, fixLimit};
+  for (int k = start + t; k < meta.w; k += blockDim.x) {
+    if constexpr (Cache) {
+      int term; unsigned ids, ed=0;
+      if constexpr (Cache==1) {
+        const int2 rec=localTerms[k];
+        term=rec.x; ids=unsigned(rec.y);
+      } else {
+        const int4 rec=edgeTerms[k];
+        term=rec.x; ids=unsigned(rec.y); ed=unsigned(rec.z);
+      }
+      if (term<0) continue;
+      const int4 a=make_int4(ids&255,(ids>>8)&255,(ids>>16)&255,ids>>24);
+      if (k<meta.y) bond_eval<Cache==2>(make_int2(a.x,a.y),int2{},T.bondPrm[term],ps,box,sink,ed);
+      else if (k<meta.z) angle_eval<Cache==2>(a,int4{},T.anglePrm[term],ps,box,sink,ed);
+      else dihedral_eval<Cache==2>(a,int4{},T.dihedPrm,T.dihedRanges[term],ps,box,sink,ed);
+    } else {
+      const int term = list[k];
+      if (term < 0) continue;
+      if (k < meta.y) bond_term(term, T.bondAtoms, T.bondSlots, T.bondPrm, pos, box, sink);
+      else if (k < meta.z) angle_term(term, T.angleAtoms, T.angleSlots, T.anglePrm, pos, box, sink);
+      else dihedral_term(term, T.dihedAtoms, T.dihedSlots, T.dihedPrm, T.dihedRanges, pos, box, sink);
+    }
+  }
+  __syncthreads();
+  if (t < Tile && a < n) {
+    auto component = [&](int k) {
+      float v=f[k];
+      if constexpr (Fix) v += z[k] * (1.f/BondSink<Tile,Fix>::fineScale);
+      if constexpr (Fix) v += q[k] * (1.f/BondSink<Tile,Fix>::scale);
+      return v;
+    };
+    float3 fs = make_float3(component(t),component(Tile+t),component(2*Tile+t));
+    if (corr.start[a] != corr.end[a]) {
+      box.tri = 0;
+      const float3 fc = accumulate_bcc(corr, a, box, pos);
+      fs.x += fc.x; fs.y += fc.y; fs.z += fc.z;
+    }
+    soa_store(combined, n, a, fs);
+  }
 }
 
 // ---------------------------------------------------------------- CHARMM terms
@@ -315,6 +486,7 @@ BondedForces::BondedForces(int natoms, const std::vector<Bond>& bonds, const std
     dr.push_back({first, (int)dp.size()});
   }
   int maxSlots = cnt.empty() ? 0 : *std::max_element(cnt.begin(), cnt.end());
+  maxFanIn_=maxSlots;
   for (int& c : cnt) c = std::min(c, 1);  // forces are accumulated in a single entry per atom
   bondAtoms_.upload(ba); bondSlots_.upload(bs); bondParams_.upload(bp);
   angleAtoms_.upload(aa); angleSlots_.upload(as); angleParams_.upload(ap);
@@ -469,19 +641,187 @@ void BondedForces::set_charmm(const Topology& top) {
   charmm_ = true;
 }
 
-void BondedForces::compute(const float4* pos, const Box& box, double* energy, bool withEnergy, cudaStream_t s) {
+void BondedForces::prepare_tiles(const int* activeDevice, int nActive) {
+  const char* option = std::getenv("ACEMD_BONDED_OWNER");
+  const int mode = option ? std::atoi(option) : 2;
+  if (mode < 0 || mode > 2) fail("ACEMD_BONDED_OWNER must be 0..2");
+  if (!mode || !nActive) return;
+  int dev, sms, major, minor;
+  CUDA_CHECK(cudaGetDevice(&dev));
+  CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
+  CUDA_CHECK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev));
+  // Ada is the tested architecture. The native shared integer path is used
+  // only with a bounded fan-in. Otherwise keep the ordinary floating-point sum.
+  if (major != 8 || minor != 9) return;
+  CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+  std::vector<int> active(nActive);
+  CUDA_CHECK(cudaMemcpy(active.data(), activeDevice, sizeof(int)*active.size(), cudaMemcpyDeviceToHost));
+  std::vector<int2> bonds;
+  std::vector<int4> angles, dihedrals;
+  bondAtoms_.download(bonds); angleAtoms_.download(angles); dihedAtoms_.download(dihedrals);
+  const size_t nTerms = bonds.size() + angles.size() + dihedrals.size();
+  // Device list bounds and the loop induction variable are signed ints.
+  const size_t indexLimit = size_t(std::numeric_limits<int>::max()) - kThreads;
+  if (nTerms > indexLimit || size_t(n_) > indexLimit) return;
+  float fixLimit = 0.f;
+  if (mode == 2 && maxFanIn_ > 0 && maxFanIn_ <= 4096) {
+    constexpr float scale = BondSink<kOwnerTile, true>::scale;
+    // Strict bound on each accepted |F|*scale, even when converting the
+    // integer threshold to float rounds upward. Rounding to nearest integer
+    // gives sum of magnitudes <= 2^28 for any addition order. Each residual
+    // integer has magnitude <= 2048; its sum is bounded by 4096*2048.
+    const int cap = (1<<28) / maxFanIn_;
+    fixLimit = std::nextafter(float(cap), 0.f) / scale;
+  }
+
+  // Prefer the existing plan. If bonded incidence is too sparse for a wave
+  // of two-warp owners, halve the number of destinations per CTA. A one-warp
+  // owner keeps the original four warps of term evaluation. A half-warp
+  // owner has less work per block and uses two evaluation warps instead.
+  // Only try the narrower plans with bounded fixed-point fan-in: they use
+  // geometry caches to amortize the increasing inter-tile duplication.
+  auto prepare = [&](int width, int cache) {
+    const int nTiles = (n_ + width - 1) / width;
+    if (nTiles < sms) return false;
+    std::vector<std::array<std::vector<int>, 3>> lists(nTiles);
+    std::vector<char> corrTile(nTiles);
+    for (int atom : active) corrTile[atom / width] = 1;
+    size_t work = 0;
+    auto record = [&](int kind, int term, std::initializer_list<int> atoms) {
+      std::array<int, 4> covered{};
+      int count = 0;
+      for (int i : atoms) {
+        const int tile = i / width;
+        if (std::find(covered.begin(), covered.begin()+count, tile) == covered.begin()+count) {
+          lists[tile][kind].push_back(term);
+          covered[count++] = tile;
+          ++work;
+        }
+      }
+    };
+    for (int i=0; i<(int)bonds.size(); ++i) record(0, i, {bonds[i].x,bonds[i].y});
+    for (int i=0; i<(int)angles.size(); ++i) record(1, i, {angles[i].x,angles[i].y,angles[i].z});
+    for (int i=0; i<(int)dihedrals.size(); ++i) record(2, i, {dihedrals[i].x,dihedrals[i].y,dihedrals[i].z,dihedrals[i].w});
+    if (work > 2 * nTerms) return false;
+    int populated = 0;
+    for (int t=0; t<nTiles; ++t)
+      if (corrTile[t] || !lists[t][0].empty() || !lists[t][1].empty() || !lists[t][2].empty()) ++populated;
+    if (populated < sms) return false;
+
+    std::vector<int4> tiles, eTerms;
+    std::vector<int> list, pAtoms;
+    std::vector<int2> pTerms, ranges, ePairs;
+    size_t padded = 0, maxWork = 0;
+    for (int t=0; t<nTiles; ++t) {
+      const auto& bin=lists[t];
+      const size_t w=bin[0].size() + bin[1].size() + bin[2].size();
+      if (!w && !corrTile[t]) continue;
+      maxWork = std::max(maxWork, w);
+      int bounds[3];
+      // IDs [0,width) always designate owner atoms. Halo IDs never receive
+      // a force, including in the edge-cache variant where they aren't read.
+      const int base = t * width;
+      std::vector<int> local(cache ? width : 0, -1);
+      std::map<int,int> halo;
+      auto local_id = [&](int atom) {
+        const int r = atom - base;
+        if (unsigned(r) < unsigned(width)) { local[r] = atom; return unsigned(r); }
+        const auto [it,inserted] = halo.insert({atom,int(local.size())});
+        if (inserted) local.push_back(atom);
+        return unsigned(it->second);
+      };
+      std::map<std::pair<int,int>,int> edgeMap;
+      std::vector<int2> tileEdges;
+      auto edge_id = [&](int i, int j) {
+        const auto [it,inserted] = edgeMap.insert({std::minmax(i,j),int(tileEdges.size())});
+        if (inserted) tileEdges.push_back(make_int2(it->first.first,it->first.second));
+        return unsigned(it->second) | (i > j ? kGeometryCapacity : 0u);
+      };
+      for (int k=0; k<3; ++k) {
+        const size_t next = padded + (bin[k].size() + 31) / 32 * 32;
+        if (next > indexLimit) return false;
+        if (!cache) {
+          list.insert(list.end(), bin[k].begin(), bin[k].end());
+          list.resize(next, -1);
+        } else {
+          for (int j : bin[k]) {
+            const int4 a = k==0 ? make_int4(bonds[j].x,bonds[j].y,0,0) : (k==1 ? angles[j] : dihedrals[j]);
+            const unsigned v0 = local_id(a.x), v1 = local_id(a.y);
+            const unsigned v2 = k==0 ? 0u : local_id(a.z);
+            const unsigned v3 = k!=2 ? 0u : local_id(a.w);
+            if (local.size() > kGeometryCapacity) return false;
+            const int ids = int(v0 | (v1<<8) | (v2<<16) | (v3<<24));
+            if (cache==1) pTerms.push_back(make_int2(j,ids));
+            else {
+              const unsigned e0 = edge_id(a.x,a.y);
+              const unsigned e1 = k==0 ? 0u : edge_id(a.z,a.y);
+              const unsigned e2 = k!=2 ? 0u : edge_id(a.z,a.w);
+              if (tileEdges.size() > kGeometryCapacity) return false;
+              eTerms.push_back(make_int4(j,ids,int(e0 | (e1<<8) | (e2<<16)),0));
+            }
+          }
+          if (cache==1) pTerms.resize(next, make_int2(-1,0));
+          else eTerms.resize(next, make_int4(-1,0,0,0));
+        }
+        bounds[k] = int(padded = next);
+      }
+      if (cache==1) {
+        if (pAtoms.size() + local.size() > indexLimit) return false;
+        ranges.push_back(make_int2(int(pAtoms.size()),int(local.size())));
+        pAtoms.insert(pAtoms.end(),local.begin(),local.end());
+      } else if (cache==2) {
+        if (ePairs.size() + tileEdges.size() > indexLimit) return false;
+        ranges.push_back(make_int2(int(ePairs.size()),int(tileEdges.size())));
+        ePairs.insert(ePairs.end(),tileEdges.begin(),tileEdges.end());
+      }
+      tiles.push_back(make_int4(base,bounds[0],bounds[1],bounds[2]));
+    }
+
+    // Commit only complete plans: overflow or insufficient cache capacity
+    // leaves the original non-owner force path available.
+    std::vector<int> counts;
+    slotCount_.download(counts);
+    for (int atom : active) counts[atom] = 1;
+    fusedSlotCount_.upload(counts);
+    tileTerms_.upload(list);
+    tilePosRange_.upload(ranges);
+    tileLocalTerms_.upload(pTerms); tilePosAtoms_.upload(pAtoms);
+    tileEdgeTerms_.upload(eTerms); tileEdges_.upload(ePairs);
+    tiles_.upload(tiles);
+    ownerWidth_ = width;
+    fixLimit_ = fixLimit;
+    combined_.zero();
+    log_printf("# Bonded owner tiles: %zu CTAs for %d SMs, %zu/%zu listed terms, max %zu per tile, fixed %d, width %d, cache %d\n",
+               tiles.size(), sms, work, nTerms, maxWork, fixLimit_ > 0.f, width, cache);
+    return true;
+  };
+  if (prepare(kOwnerTile,0)) return;
+  if (fixLimit && !prepare(kPositionOwnerTile,1)) prepare(kEdgeOwnerTile,2);
+}
+
+void BondedForces::compute(const float4* pos, const Box& box, double* energy, bool withEnergy, cudaStream_t s,
+                           const BccCorrectionsView& corr) {
   int nb = (int)bondAtoms_.size(), na = (int)angleAtoms_.size(), nd = (int)dihedAtoms_.size();
   auto align = [](int x) { return (x + 31) / 32 * 32; };
   int angleBase = align(nb), dihedBase = angleBase + align(na), end = dihedBase + nd;
-  CUDA_CHECK(cudaMemsetAsync(combined_.data(), 0, sizeof(float3) * n_, s));
-  if (!end && !charmm_) return;
   Terms T{bondAtoms_.data(), bondSlots_.data(), bondParams_.data(), angleAtoms_.data(), angleSlots_.data(),
           angleParams_.data(), dihedAtoms_.data(), dihedSlots_.data(), dihedParams_.data(), dihedRanges_.data(), nb, na, nd};
+  if (!withEnergy && corr.start) {
+    const auto kernel = ownerWidth_==kPositionOwnerTile ? bonded_tiles_kernel<kPositionOwnerTile,true,1> :
+                        ownerWidth_==kEdgeOwnerTile ? bonded_tiles_kernel<kEdgeOwnerTile,true,2> :
+                        fixLimit_ > 0.f ? bonded_tiles_kernel<kOwnerTile,true> : bonded_tiles_kernel<kOwnerTile,false>;
+    const int threads = ownerWidth_==kEdgeOwnerTile ? kThreads / 2 : kThreads;
+    kernel<<<int(tiles_.size()), threads, 0, s>>>(T, tiles_.data(), tileTerms_.data(), pos, box, combined_.data(), n_,
+      corr, fixLimit_, tileLocalTerms_.data(), tilePosRange_.data(), tilePosAtoms_.data(), tileEdgeTerms_.data(), tileEdges_.data());
+    CUDA_CHECK_LAUNCH();
+    return;
+  }
+  CUDA_CHECK(cudaMemsetAsync(combined_.data(), 0, sizeof(float3) * n_, s));
+  if (!end && !charmm_) return;
   auto k = withEnergy ? bonded_kernel<true> : bonded_kernel<false>;
   float3* dst = fixed_.size() ? reinterpret_cast<float3*>(fixed_.data()) : combined_.data();
   const int nsigned = fixed_.size() ? -n_ : n_;
-  if (end)
-    k<<<blocks_for(end, kThreads), kThreads, 0, s>>>(T, angleBase, dihedBase, end, pos, box, dst, nsigned, energy);
+  if (end) k<<<blocks_for(end, kThreads), kThreads, 0, s>>>(T, angleBase, dihedBase, end, pos, box, dst, nsigned, energy);
   if (charmm_) {
     const int impBase = align(nub_), cmapBase = impBase + align(nimp_), cend = cmapBase + ncmap_;
     if (cend) {

@@ -3,14 +3,14 @@
 // Keep the inherited 32-bit fixed-point sums, support bound and output layout.
 // Included privately by pme.cu.
 // D: also spread the LJ-PME dispersion coefficients (coef, per atom) into gridD with the same weights.
-template<int Guard=0, bool D=false>
+template<int Guard=0, bool D=false,int N=32,int T=10>
 __global__ void __launch_bounds__(128)
 bcc_spread_si4(CellView cv,float3 gs,float3 margin,float* grid,const int* rebuild=nullptr,
                float* gridD=nullptr,const float* __restrict__ coef=nullptr) {
   // The flag is immutable after displacement. An inactive CTA never
   // reads cell memory or touches the grid, even when the other branch runs.
   if constexpr (Guard != 0) if (bool(*rebuild) != (Guard > 0)) return;
-  constexpr int B=128,T=10,S=T,N=32,RS=34,RN=N*N*RS;
+  constexpr int B=128,S=T,RS=N+2,RN=N*N*RS;
   __shared__ int tile[T*T*S],start[9],cell[8];
   __shared__ int tileD[D?T*T*S:1];
   const int tid=threadIdx.x,cos=blockIdx.x&1,brick=blockIdx.x>>1;
@@ -80,7 +80,7 @@ bcc_spread_si4(CellView cv,float3 gs,float3 margin,float* grid,const int* rebuil
   for(int i=tid;i<T*T*T;i+=B){
     const int x=i/(T*T),y=i/T%T,z=i%T;
     const int val=tile[(x*T+y)*S+z];
-    const int g=cos*RN+(((ox+x)&31)*N+((oy+y)&31))*RS+((oz+z)&31);
+    const int g=cos*RN+((bcc_grid_wrap<N>(ox+x)*N+bcc_grid_wrap<N>(oy+y))*RS+bcc_grid_wrap<N>(oz+z));
     if(val)atomicAdd(grid+g,val*kInvGridFix);
     if constexpr(D){const int vd=tileD[(x*T+y)*S+z];if(vd)atomicAdd(gridD+g,vd*kInvGridFix);}
   }
