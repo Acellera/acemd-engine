@@ -8,6 +8,10 @@
 | ApoA1 | `apoa1.prmtop`, `apoa1.pdb` | 92,224 (net charge −14) | 108.861 | OpenMM `examples/benchmarks/apoa1.pdb` (MIT), the ApoA1 benchmark of NAMD and of OpenMM's `benchmark.py --test apoa1pme` | amber14 ff14SB + lipid17 + TIP3P, as OpenMM's `benchmark.py` |
 | BACE | `bace.prmtop`, `bace.pdb` | 69,983 | 88.546 | NVIDIA cuPotential `data/bace/solvated.pdb.gz` (Apache-2.0): the BACE protein of OpenFreeEnergy/openfe-benchmarks (MIT, notice below), solvated and equilibrated by NVIDIA | Amber14 (ff14SB) + TIP3P-FB, the water it was equilibrated with |
 
+The tests read `<name>.system.xml.gz` (the OpenMM System) and `<name>.state.xml.gz` (positions with the constraints
+applied, velocities at 300 K, box), written from these files by `python tests/test_force_accuracy.py --write-inputs`
+(no GPU needed; the same OpenMM writes the same bytes). Every agent then runs the same System.
+
 The DHFR, BACE and ApoA1 prmtops were written with ParmEd from the OpenMM force-field systems (created without
 constraints and with flexible water). For ApoA1 the System built from the prmtop was compared with the one built
 from OpenMM's force-field files: the same constraints and exceptions, parameters equal to the nine digits of the
