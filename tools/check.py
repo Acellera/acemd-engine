@@ -3,7 +3,7 @@
 
     python tools/check.py                           # TYK2, DHFR, BACE and ApoA1: every check, 2.5 to 5 min each
     python tools/check.py --quick                   # TYK2 only, shorter runs: about 2 minutes
-    python tools/check.py --baseline /path/to/main/build/libacemd5.so   # also the speed against another build
+    python tools/check.py --baseline /path/to/reference/build/libacemd5.so   # also the speed against another build
     python tools/check.py --speed-only --baseline ...   # the speed alone, while iterating (not for a pull request)
     python tools/check.py --systems tyk2,dhfr_ortho --device 1 --out check.json
 

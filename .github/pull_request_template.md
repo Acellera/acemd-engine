@@ -8,10 +8,12 @@ Related issue, if any: #
 
 GPU and driver:
 
-Gain over `main` on this GPU, per system and geometric mean over TYK2, DHFR, BACE and ApoA1 (the "Gain over the
-baseline" line of `check.py`):
+Reference tag (AGENTS.md, "The goal"):
 
-Output of `python tools/check.py --baseline <main build>` (the full check, not `--quick`):
+Gain over the reference on this GPU, per system and geometric mean over TYK2, DHFR, BACE and ApoA1 (the "Gain over
+the baseline" line of `check.py`):
+
+Output of `python tools/check.py --baseline <reference build>` (the full check, not `--quick`):
 
 ```text
 ```
