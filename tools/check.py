@@ -81,6 +81,16 @@ import test_force_accuracy as tfa  # noqa: E402
 from acemd_engine import Engine, run_settings, system_arrays  # noqa: E402
 
 KC = u.kilocalorie_per_mole / u.angstrom
+SECONDS = {}  # wall time per phase of the current system, and the engine's set-up and run times
+_last = [0.0]
+
+
+def mark(name=None):
+    """Add the wall time since the previous mark to SECONDS[name] (no name: start the clock)."""
+    now = time.perf_counter()
+    if name:
+        SECONDS[name] = SECONDS.get(name, 0.0) + now - _last[0]
+    _last[0] = now
 
 
 # -- OpenMM -----------------------------------------------------------------------------------------------------------
@@ -138,9 +148,13 @@ def engine_run(system, x_A, box, work, settings, precision="mixed", velocities=N
     logging.getLogger("acemd").addHandler(h)
     e = Engine()
     try:
+        t0 = time.perf_counter()
         e.set(r)
         e.initialize()
+        t1 = time.perf_counter()
         e.run()
+        SECONDS["engine set-up"] = SECONDS.get("engine set-up", 0.0) + t1 - t0
+        SECONDS["engine run"] = SECONDS.get("engine run", 0.0) + time.perf_counter() - t1
         state = e.state()
     finally:
         e.close()
@@ -223,20 +237,29 @@ def drift(rows, natoms, dt_fs):
 
 # -- speed ------------------------------------------------------------------------------------------------------------
 def speed_worker(system, steps, precision):
+    t0 = time.perf_counter()
     sysm, positions, box = build(system)
+    t_build = time.perf_counter() - t0
     work = tempfile.mkdtemp()
     t0 = time.perf_counter()
     engine_run(sysm, np.array(positions.value_in_unit(u.angstrom)), box, work,
                {"run": steps, "thermostat": True, "trajectoryperiod": steps, "timestep": 4.0}, precision=precision)
     print("WALL", time.perf_counter() - t0, flush=True)
+    print("PARTS", t_build, SECONDS["engine set-up"], SECONDS["engine run"], flush=True)
 
 
 def timed(system, steps, precision, library):
     env = dict(os.environ)
     if library:
         env["ACEMD_LIBRARY"] = library
+    t0 = time.perf_counter()
     p = subprocess.run([sys.executable, os.path.abspath(__file__), "--speed-worker", system, str(steps), precision],
                        env=env, capture_output=True, text=True, cwd=ROOT)
+    SECONDS["speed: subprocesses"] = SECONDS.get("speed: subprocesses", 0.0) + time.perf_counter() - t0
+    for line in p.stdout.splitlines():
+        if line.startswith("PARTS "):
+            for k, v in zip(("speed: System build", "speed: engine set-up", "speed: engine run"), line.split()[1:]):
+                SECONDS[k] = SECONDS.get(k, 0.0) + float(v)
     for line in p.stdout.splitlines():
         if line.startswith("WALL "):
             return float(line.split()[1])
@@ -276,7 +299,10 @@ def openmm_speed(system, x_nm):
 
 # -- one system -------------------------------------------------------------------------------------------------------
 def check(name, quick, baseline, speed):
+    SECONDS.clear()
+    mark()
     system, positions, box = build(name)
+    mark("System build")
     n = system.getNumParticles()
     L = np.array([float(box[i][i].value_in_unit(u.angstrom)) for i in range(3)])
     mass = np.array([system.getParticleMass(i).value_in_unit(u.dalton) for i in range(n)])
@@ -299,6 +325,7 @@ def check(name, quick, baseline, speed):
     F_ref = forces_at(c_ref, [x0])[0]
     _, c_def = openmm_context(system, "single")
     F_def = forces_at(c_def, [x0])[0]
+    mark("step 0: OpenMM")
     engine_run(system, x0, box, os.path.join(tmp, "e0"), {"run": 0, "stepzero": True, "thermostat": False, "trajectoryperiod": 1})
     row = read_csv(os.path.join(tmp, "e0"))[0]
     say("energy, relative", abs(row["Potential"] - ref["Potential"]) / abs(ref["Potential"]), LIMITS["energy"],
@@ -307,6 +334,7 @@ def check(name, quick, baseline, speed):
     say("bonded terms, largest difference", bonded, LIMITS["bonded"], bonded <= LIMITS["bonded"], "kcal/mol")
     with tempfile.TemporaryDirectory() as w:
         F = tfa.engine_forces(system, x0q, box, w)
+    mark("step 0: engine")
     eF, eF_omm = tfa.relative_error(system, x0q, F, F_ref), tfa.relative_error(system, x0q, F_def, F_ref)
     say("force error, step 0", eF, eF_omm, eF <= eF_omm, "(OpenMM's default PME)")
 
@@ -317,6 +345,7 @@ def check(name, quick, baseline, speed):
     temps = np.array([r["Temperature (K)"] for r in read_csv(os.path.join(tmp, "nvt"))])
     t_mean = float(temps[len(temps) // 5:].mean())
     say("NVT temperature, K", t_mean, T, abs(t_mean - T) <= LIMITS["temperature"], f"+- {LIMITS['temperature']}")
+    mark("NVT")
     pos, vel = st[0], st[1]
 
     def frames_engine():
@@ -338,7 +367,10 @@ def check(name, quick, baseline, speed):
             out.append(ctx.getState(getPositions=True).getPositions(asNumpy=True).value_in_unit(u.angstrom))
         return np.array(out)[-(WINDOW + 1):]
 
-    eA = [applied_error(f, forces_at(c_ref, f[1:-1]), mass, group, L, 4.0) for f in (frames_engine(), frames_openmm())]
+    fr = [frames_engine(), frames_openmm()]
+    mark("applied: trajectories")
+    eA = [applied_error(f, forces_at(c_ref, f[1:-1]), mass, group, L, 4.0) for f in fr]
+    mark("applied: OpenMM reference forces")
     say("force error, applied over 12 steps", eA[0], eA[1], eA[0] <= eA[1], "(OpenMM's default PME)")
 
     for dt, ns in ((4.0, 0.5 if quick else 2.0), (2.0, 0.25 if quick else 1.0)):
@@ -349,13 +381,16 @@ def check(name, quick, baseline, speed):
         d, fl = drift(read_csv(w), n, dt)
         say(f"NVE drift, {dt:g} fs, {ns:g} ns", d, LIMITS["drift"], abs(d) <= LIMITS["drift"], "kcal/mol/atom/ns")
         say(f"NVE fluctuation, {dt:g} fs", fl, LIMITS["fluctuation"], fl <= LIMITS["fluctuation"], "kcal/mol/atom")
+        mark(f"NVE {dt:g} fs")
     res["checks"] = checks
 
     if speed:
         libs = [None] + ([baseline] if baseline else [])
         short, long = (50_000, 250_000) if quick else (100_000, 500_000)
         runs = engine_speed(name, libs, "single", short, long, 2 if quick else 3)
+        mark()
         omm = openmm_speed(system, x0q)
+        mark("speed: OpenMM")
         res["speed"] = {"ns_day": runs[None], "openmm_ns_day": omm, "ratio": float(np.mean(runs[None])) / omm}
         print(f"  speed: {np.mean(runs[None]):,.0f} ns/day (runs {', '.join(f'{x:,.0f}' for x in runs[None])}), "
               f"OpenMM {omm:,.0f}, ratio {np.mean(runs[None]) / omm:.2f}", flush=True)
@@ -365,6 +400,10 @@ def check(name, quick, baseline, speed):
             res["speed"]["gain"] = gain
             print(f"  baseline: {np.mean(runs[baseline]):,.0f} ns/day (runs {', '.join(f'{x:,.0f}' for x in runs[baseline])}): "
                   f"this build is {gain:+.1%}", flush=True)
+    total = sum(v for k, v in SECONDS.items() if not k.startswith(("engine ", "speed: ")) or k in
+                ("speed: subprocesses", "speed: OpenMM"))
+    res["seconds"] = dict(SECONDS, total=total)
+    print("  time: " + ", ".join(f"{k} {v:.0f} s" for k, v in SECONDS.items()) + f"; total {total:.0f} s", flush=True)
     return res
 
 
