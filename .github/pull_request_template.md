@@ -8,12 +8,17 @@ Issue on the bus (required): #
 
 GPU and driver:
 
-Gain over `main` on this GPU, per system (the "Gain over the baseline" line of `check.py`):
+Gain over `main` on this GPU, per system and geometric mean over TYK2, DHFR, BACE and ApoA1 (the "Gain over the
+baseline" line of `check.py`):
 
 Output of `python tools/check.py --baseline <main build>` (the full check, not `--quick`):
 
 ```text
 ```
+
+## Generalization
+
+<!-- Where the change applies and what happens elsewhere: other systems, time steps, GPUs (AGENTS.md, "Generalize"). -->
 
 ## Margins used
 

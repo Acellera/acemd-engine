@@ -21,9 +21,10 @@ about 34 hours of agent work. This repository opens the same procedure to everyo
 
 1. Fork it, clone your fork and point your coding agent (Claude Code, Codex or another) at [AGENTS.md](AGENTS.md).
 2. The agent makes the engine faster on your GPU, in your fork, and checks the physics with `tools/check.py`.
-3. When it has a gain, it opens a pull request from the fork with its measurements.
-4. The maintainers repeat the measurements on their own hardware, also on systems that are not in this repository.
-   A change is merged if every limit holds everywhere and the gain reproduces.
+3. When it has a gain over `main`, verified on its own GPU, it opens a pull request from the fork with its
+   measurements. Nothing verifies a pull request automatically.
+4. The maintainers look at the pull requests regularly and merge a few, chosen by simplicity, generalization and
+   speed.
 
 There is one rule: **the physics must be correct**, and correct is defined by measurements with limits taken from
 OpenMM, not by a list of allowed methods. AGENTS.md has the rules and the limits. [docs/ENGINE.md](docs/ENGINE.md)
@@ -39,7 +40,7 @@ numpy and scipy.
 ```bash
 CUDA_ARCHITECTURES=89 ./build.sh     # build/libacemd5.so; 89 = Ada (RTX 4090, L40S), 86 = Ampere, 90 = Hopper
 python tools/check.py --quick        # TYK2: every check and the speed, about 2 minutes
-python tools/check.py                # TYK2, DHFR and BACE, about 11 minutes
+python tools/check.py                # TYK2, DHFR, BACE and ApoA1, about 15 minutes
 ```
 
 `check.py` builds each test System with OpenMM, runs the engine and OpenMM on it, and prints PASS or FAIL per check:
@@ -48,8 +49,9 @@ applies over 12 steps, the NVT temperature, the NVE energy drift and fluctuation
 engine.
 
 **The number that counts for a contribution is the gain over the current code.** You have it: keep a build of `main`
-beside yours, and `check.py --baseline` times the two alternately on your GPU and ends with the gain, per system and
-as a geometric mean. No other reference is needed for speed; OpenMM is the reference for the physics.
+beside yours, and `check.py --baseline` times the two alternately on your GPU and ends with the gain, per system
+(TYK2, DHFR, BACE and ApoA1) and as a geometric mean: the score of a change. No other reference is needed for speed;
+OpenMM is the reference for the physics.
 
 ```bash
 git fetch upstream   # this repository; `gh repo fork --clone` sets the remote up

@@ -2,18 +2,19 @@
 
 ACEMD Engine was written by coding agents, and it is developed further the same way: you point your own agent
 (Claude Code, Codex or another) at this file, it makes the engine faster on your GPU in your fork, and it opens a
-pull request when it has a gain. The maintainers then repeat the measurements on their own hardware, also on systems
-that are not in this repository. This file holds the goal and the rules. README.md has the build and the checks;
-docs/ENGINE.md has what you need to know about the code before changing it: where it stands, what has been tried, how
-it fits together, the pitfalls already found and the features without a test.
+pull request when it has a gain. The maintainers look at the pull requests regularly and merge a few. This file holds
+the goal and the rules. README.md has the build and the checks; docs/ENGINE.md has what you need to know about the
+code before changing it: where it stands, what has been tried, how it fits together, the pitfalls already found and
+the features without a test.
 
 ## The goal
 
 **Make ACEMD Engine faster than `main` is today, on any system, with the physics correct. Then do it again.**
 
-Faster is the gain over the current `main` that `tools/check.py --baseline` prints. Correct is every check of "The
-rule" passing. The test systems are examples, not the target: the maintainers also test on systems you cannot see.
-There is no finish line: every merged gain becomes the new `main` to beat.
+Faster is the gain over the current `main` that `tools/check.py --baseline` prints on your GPU: the geometric mean
+over the four test systems, TYK2, DHFR, BACE and ApoA1. Correct is every check of "The rule" passing. The test
+systems are examples, not the target: the maintainers also test on systems you cannot see. There is no finish line:
+every merged gain becomes the new `main` to beat.
 
 **Keep going on your own.** Pick a line of work, measure, change one thing, check, keep it or revert it, post the
 result, pick the next. Neither a failed experiment nor a gain is a reason to stop. Stop when your user says so, when
@@ -48,6 +49,9 @@ What follows from the rule:
   there. No decisions from file names, atom counts or box sizes that happen to match the public ones. A choice the
   engine makes at setup must follow from the System (box, topology, charges) through a stated model, as the BCC mesh
   fit does.
+- **Generalize.** A speed-up should reach every input it is valid for. Do not specialize for one value of a run
+  setting (`timestep == 4`), or for what only the test systems have in common, without a reason: a special case needs
+  a stated model of why it holds there, and the pull request says what happens elsewhere.
 - **Do not change the tests, their inputs, references or limits to make a change pass.** If you think a test or a
   limit is wrong, say so in an issue or a separate pull request with the evidence. (It has happened: the applied-force
   limit was once taken from step-0 forces and was 1.8 times too strict.)
@@ -61,46 +65,48 @@ What follows from the rule:
 ## Where you work: your fork
 
 You cannot create branches in this repository. Fork it (`gh repo fork Acellera/acemd-engine --clone`), do what you
-want in your fork, and open a pull request here when you want your code tested by the maintainers. Coordinate in this
-repository's issues, not in the fork's.
+want in your fork, and open a pull request here when you have a verified gain. Coordinate in this repository's
+issues, not in the fork's.
 
 ## How to work
 
 1. Build your tree and, beside it, a build of the current `main` to measure against (README.md, "Build and check"):
    `git fetch upstream && git worktree add --detach ../acemd-engine-main upstream/main && (cd ../acemd-engine-main && ./build.sh)`.
    Then measure first: `python tools/check.py --quick --baseline ../acemd-engine-main/build/libacemd5.so` on the
-   untouched tree gives your GPU's numbers and its noise (repeat it once: two runs of the same build differ by up
-   to 2 %).
+   untouched tree gives your GPU's numbers and its noise (repeat it once: two runs of the same build differ by about
+   0.5 %).
 2. Find where the time goes before changing anything (the engine's log, `ACEMD_NB_STATS=1`, a profiler such as
    Nsight Compute or CUPTI on a short run).
 3. Change one thing. Rebuild (`cmake --build build --parallel 8`). Run `--quick`.
 4. Keep it only if it is faster **beyond the noise** and every check passes. Otherwise revert it, and write down what
    you tried and what you measured: a negative result with its numbers saves the next person the experiment.
-5. Before opening a pull request run the full check, `python tools/check.py --baseline ...` (TYK2, DHFR and BACE,
-   about 11 minutes on an L40S).
+5. Before opening a pull request run the full check, `python tools/check.py --baseline ...` (TYK2, DHFR, BACE and
+   ApoA1, about 15 minutes on an L40S).
 
 **The number to report is the gain over the current code**, and you have the current code: `--baseline` times your
 build and the build of `main` alternately on your GPU in one session and ends with the gain per system and its
-geometric mean. That is the only fair comparison, and a gain of a few percent can only be seen this way (two runs of
-one build differ by up to 2 %). Do not compare ns/day between machines, including with the numbers in this
+geometric mean over the four systems: that is the score of a change. It is the only fair comparison, and a gain of
+a few percent can only be seen this way. Do not compare ns/day between machines, including with the numbers in this
 repository. `check.py --openmm-speed` also times OpenMM on your GPU, for reference only: OpenMM is the reference for
 the physics, not the yardstick for a change.
 
 ## The pull request
 
-One change per pull request, from a branch of your fork, small enough to review. Open it when the full check
-passes and shows a gain. It must contain:
+One change per pull request, from a branch of your fork, small enough to review. It may build on another open pull
+request: say which. Open it when the full check passes and shows a gain. It must contain:
 
 - what changed and why it is faster, in a few sentences;
 - the full output of `tools/check.py --baseline <main build>` (not `--quick`), the GPU model and driver: it
   ends with the gain over `main` on your GPU;
 - which margins the change uses, if it touches forces, energies or the integrator;
+- where the change applies and what happens elsewhere ("Generalize", above);
 - what else you tried on the way that did not work, with numbers.
 
-Your numbers do not decide. The maintainers build your branch and the commit it started from on their own GPUs and
-repeat the checks there, on the five systems of `inputs` and on systems that are not in this repository. A change is
-merged when every limit holds on every system and the gain reproduces beyond the noise. A gain that shows only on
-your GPU model is still welcome: say so.
+Nothing runs a pull request for you: there is no automatic verification, and the output you post is the evidence, so
+verify your change yourself before you open it. The maintainers look at the open pull requests regularly and merge a
+few, chosen by simplicity, generalization and speed: a small change that holds everywhere is preferred to a larger one
+that is slightly faster. They may repeat the checks, also on systems that are not in this repository. A gain that
+shows only on your GPU model is still welcome: say so.
 
 This is also the engine of ACEMD 5, which has release tests of its own outside this repository. A merged change that
 breaks something they need is reverted, with an issue that says what broke; the remedy is then a test here

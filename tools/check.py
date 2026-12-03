@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check a build of the engine: is the physics still right, and how fast is it?  (AGENTS.md: the rule and its limits)
 
-    python tools/check.py                           # TYK2, DHFR and BACE: every check, 2.5 to 5 minutes per system
+    python tools/check.py                           # TYK2, DHFR, BACE and ApoA1: every check, 2.5 to 5 min each
     python tools/check.py --quick                   # TYK2 only, shorter runs: about 2 minutes
     python tools/check.py --baseline /path/to/main/build/libacemd5.so   # also the speed against another build
     python tools/check.py --speed-only --baseline ...   # the speed alone, while iterating (not for a pull request)
@@ -434,7 +434,7 @@ def main():
     os.chdir(ROOT)  # the inputs' paths are relative to the repository
     if args.speed_worker:
         return speed_worker(args.speed_worker[0], int(args.speed_worker[1]), args.speed_worker[2])
-    names = args.systems.split(",") if args.systems else (["tyk2"] if args.quick else ["tyk2", "dhfr", "bace"])
+    names = args.systems.split(",") if args.systems else (["tyk2"] if args.quick else ["tyk2", "dhfr", "bace", "apoa1"])
     unknown = [s for s in names if s not in tfa.SYSTEMS]
     if unknown:
         sys.exit(f"unknown system(s) {unknown}; choose from {list(tfa.SYSTEMS)}")
