@@ -749,6 +749,8 @@ Simulation::Simulation(const EngineInput& in) : cfg_(in.cfg) {
       // Refine the lattice rather than expand the near list, but keep the same
       // P4 window and analytic error model. Stay in the calibrated spacing and
       // water domain, and use no more model error than the existing split.
+      // The choice depends on the System and the skin (work model), not on the
+      // time step; the 9 A cutoff and 7.5 A switch are the only ones tested.
       const bool defaultMesh = !std::getenv("ACEMD_BCC_LEGACY_GRID") &&
                                !std::getenv("ACEMD_BCC_HMAX") &&
                                !std::getenv("ACEMD_BCC_MINRATIO") && !std::getenv("ACEMD_BCC_COMPOSED_NEAR");
@@ -756,8 +758,8 @@ Simulation::Simulation(const EngineInput& in) : cfg_(in.cfg) {
       if (defaultMesh && esp_.bcc && cfg_.bccratio<0 && !cfg_.ljpme && !cfg_.barostat && !box_.tri &&
           !cfg_.deterministic && !cfg_.fastmode && !cfg_.compactlj && !cfg_.openmmswitch && cfg_.minimize==0 &&
           !top_.charmm && top_.vsites.empty() && !gbParams_ && nRestraints_==0 && nRepulsions_==0 &&
-          (cfg_.timestep==2. || cfg_.timestep==4.) && cfg_.switching && cfg_.cutoff==kLJOriginalCut &&
-          cfg_.switchdist==kLJOriginalSwitch && skin==1.5 && top_.nLjTypes<=32 &&
+          cfg_.switching && cfg_.cutoff==kLJOriginalCut &&
+          cfg_.switchdist==kLJOriginalSwitch && top_.nLjTypes<=32 &&
           hmax<=1.45*hmin && w>=.80 && q2>0.) {
         const double qScale=kCoulomb*q2/std::sqrt(n_);
         const double rmsBudget=std::min(.009, qScale*esp_.bccPairForceRms);
@@ -852,7 +854,7 @@ Simulation::Simulation(const EngineInput& in) : cfg_(in.cfg) {
       esp_.bcc && !smallBox_ && !box_.tri && cfg_.bccratio <= 0. && rigidWaterChargeFraction >= .80 &&
       !cfg_.ljpme && !cfg_.barostat && !cfg_.deterministic && !in.cfg.minimize && !gbParams_ &&
       !top_.charmm && top_.vsites.empty() && nRestraints_ == 0 && nRepulsions_ == 0 && top_.nLjTypes <= 32 &&
-      (cfg_.timestep == 2. || cfg_.timestep == 4.) && !std::getenv("ACEMD_NO_C2_LJ")) {
+      !std::getenv("ACEMD_NO_C2_LJ")) {
     // Propose moving the outer support in by 40% of the original switching
     // width. Start just below the original switch to spread the change in
     // force over the band, rather than concentrate it at the old cutoff.
@@ -898,11 +900,11 @@ Simulation::Simulation(const EngineInput& in) : cfg_(in.cfg) {
   for (size_t c = 0; c < cs.clusters.size(); ++c)
     if (cs.clusters[c].isWater)
       for (int k = 0; k < 3; ++k) rigidBody[cs.clusters[c].atom[k]] = (int)c;
-  // The extra role-list policy is only exercised on ordinary constrained, fixed-box BCC MD.
-  // Leave all legacy/experimental inputs on their existing policy.
+  // The extra role-list policy is for ordinary constrained, fixed-box BCC MD at any time step and skin (the travel
+  // budgets scale with the skin, and the stencil fit falls back). Other cutoffs, minimization and the untested
+  // features (docs/ENGINE.md) keep their existing policy.
   np.modelRole3 = cfg_.cutoff == kLJOriginalCut && cfg_.switchdist == kLJOriginalSwitch &&
-                  cfg_.pairlistdist == cfg_.cutoff + 1.5 && cfg_.bccratio < 0 &&
-                  (cfg_.timestep == 2. || cfg_.timestep == 4.) && constraints_ && !fromCheckpoint &&
+                  cfg_.bccratio < 0 && constraints_ && !fromCheckpoint &&
                   !cfg_.barostat && !cfg_.minimize && !cfg_.deterministic && !cfg_.ljpme &&
                   !cfg_.fastmode && !cfg_.compactlj && !cfg_.openmmswitch && !top_.charmm &&
                   top_.vsites.empty() && !gb_ && !nRestraints_ && !nRepulsions_;
@@ -910,7 +912,6 @@ Simulation::Simulation(const EngineInput& in) : cfg_(in.cfg) {
   np.splitCorrections = !cfg_.deterministic && !cfg_.fastmode && !cfg_.barostat && !cfg_.ljpme &&
                         !top_.charmm && !forceExt_.size() && !resumedFromCheckpoint_ && !nonperiodic_ &&
                         !box_.tri && cfg_.minimize == 0 && constraints_ &&
-                        (cfg_.timestep == 2.0 || cfg_.timestep == 4.0) &&
                         cfg_.cutoff == kLJOriginalCut && cfg_.switchdist == kLJOriginalSwitch &&
                         std::getenv("ACEMD_INLINE_CORRECTIONS") == nullptr;
   nonbonded_ = std::make_unique<Nonbonded>(top_, np, box_, rigidBody);
@@ -974,8 +975,7 @@ Simulation::Simulation(const EngineInput& in) : cfg_(in.cfg) {
       if (K[d] <= 0) K[d] = pme_grid_size(boxDims_[d], cfg_.pmegridspacing);
     // Keep the legacy path for minimization and features not covered by the cell-list MD checks.
     const bool flexSpread = !cfg_.ljpme && !cfg_.barostat && !cfg_.deterministic && !cfg_.fastmode &&
-                            !top_.charmm && top_.vsites.empty() && cfg_.minimize==0 && cs.nWaters>0 &&
-                            (cfg_.timestep==2.0 || cfg_.timestep==4.0);
+                            !top_.charmm && top_.vsites.empty() && cfg_.minimize==0 && cs.nWaters>0;
     const bool allowGatherPlan = flexSpread && constraints_ && !box_.tri && !nonperiodic_ &&
         !fromCheckpoint && !gb_ && !nRestraints_ && !nRepulsions_ && !forceExt_.size() &&
         cfg_.cutoff == kLJOriginalCut && cfg_.switchdist == kLJOriginalSwitch;
@@ -1741,7 +1741,7 @@ void Simulation::run() {
   const bool specializeMiddle = esp_.bcc && !box_.tri && !nonbonded_->small() && !cfg_.barostat &&
       !cfg_.deterministic && !cfg_.ljpme && !cfg_.fastmode && !cfg_.minimize && !disp_ &&
       !gb_ && !restraints_ && !nRepulsions_ && !forceExt_.size() && !vsiteAtom_.size() && !top_.charmm && !resumedFromCheckpoint_ &&
-      (cfg_.timestep == 2.0 || cfg_.timestep == 4.0) && std::abs(cfg_.cutoff - kLJOriginalCut) < 1e-8;
+      std::abs(cfg_.cutoff - kLJOriginalCut) < 1e-8;
   auto stepBody = [&](long step, bool energyStep, bool wrapStep, bool exactVel) {
     int* const rebuildFlag = nonbonded_->rebuild_flag();  // the current Nonbonded's (the barostat may replace it)
     // Force/mesh scratch from the preceding step is now dead; clear it on

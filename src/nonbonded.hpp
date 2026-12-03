@@ -53,7 +53,7 @@ struct NonbondedParams {
   float rfDielectric = 0.f;  // > 0 with alpha == 0: OpenMM's reaction field (CutoffPeriodic) instead of plain truncation
   bool splitCorrections = false;  // permit a sparse correction-list kernel on force-only steps
   bool allPairs = false;     // non-periodic system: all-pairs kernel regardless of the box
-  bool modelRole3 = false;   // allow the geometric list-work model on the tested dynamics path
+  bool modelRole3 = false;   // allow the geometric list-work model (constrained fixed-box MD, any time step and skin)
   bool allowBlackwellTensor = false;  // allow automatic tensor lists for the rigid-water role plan
 };
 
