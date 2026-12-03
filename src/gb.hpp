@@ -5,7 +5,7 @@
 //   B_i  = 1 / (1/or_i - I_i)                                                                           (HCT)
 //   E    = sum_i [ -k q_i^2 / (2 B_i) + sa (R_i + probe)^2 (R_i / B_i)^6 ]
 //        + sum_{i<j} -k q_i q_j (1/f_ij - 1/rc),  f_ij = sqrt(r^2 + B_i B_j exp(-r^2 / (4 B_i B_j))),
-//   k = 138.935485 (1/eps_solute - 1/eps_solvent) kJ nm/mol. Non-periodic; computed in nm and kJ/mol, in double.
+//   k = 138.935485 (1/eps_solute - 1/eps_solvent) kJ nm/mol. Non-periodic; computed in nm and kJ/mol.
 #pragma once
 #include <cuda_runtime.h>
 
@@ -18,13 +18,18 @@ namespace acemd {
 
 class GbForce {
  public:
-  explicit GbForce(const GbParams& p);
+  GbForce(const GbParams& p, bool deterministic);
   // pos: A; force: SoA float planes (3 x n), added to (kcal/mol/A); energy: += kcal/mol when withEnergy
   void compute(const float4* pos, float* force, double* energy, bool withEnergy, cudaStream_t s);
 
  private:
   int n_;
   GbParams p_;
+  bool deterministic_;
+  DeviceBuffer<float4> posQ_;
+  DeviceBuffer<float2> radii_;
+  DeviceBuffer<float> charge_, radius_, derivative_;
+  DeviceBuffer<double> integral_;  // Born integral, then dE/dB
   DeviceBuffer<double> q_, or_, sr_, B_, dBdI_, dEdB_;
 };
 
