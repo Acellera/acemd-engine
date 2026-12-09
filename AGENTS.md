@@ -48,8 +48,8 @@ engine's default: a path that runs only in one of them is checked there.
 | Check | Limit |
 |---|---|
 | Step-0 potential energy | within 1e-3 (relative) of the reference; bond, angle, dihedral terms within 0.05 kcal/mol |
-| Step-0 force error (components along constraints removed) | no larger than OpenMM's default PME (about 5e-4; the default build is at 2e-4 to 3e-4) |
-| Applied force over 12 NVE steps at 4 fs, from the positions written at every step | no larger than OpenMM's default PME from the same state (about 2.7e-3; the default build is at 1.0e-3 to 1.5e-3) |
+| Step-0 force error (components along constraints removed) | no larger than OpenMM's default PME (about 5e-4; the default build is at 2.9e-4 to 3.7e-4) |
+| Applied force over 12 NVE steps at 4 fs, from the positions written at every step | no larger than OpenMM's default PME from the same state (about 2.7e-3; the default build is at 1.6e-3 to 2.0e-3) |
 | NVT temperature | within 1 K of 300 K |
 | NVE energy drift at 4 fs and at 2 fs | within 0.02 kcal/mol/atom/ns (the default build: +0.006 to +0.010 at 4 fs, within 0.0006 at 2 fs) |
 | NVE energy fluctuation | within 0.002 kcal/mol/atom |

@@ -4,18 +4,22 @@ Where the engine stands, what has already been measured, how the code fits toget
 the open work. The rules for contributing are in [AGENTS.md](../AGENTS.md); the build and the checks are in
 [README.md](../README.md). Paths are relative to the repository root.
 
-## Where the engine stands (26 November 2026, NVIDIA L40S)
+## Where the engine stands (the tag `reference-2`, NVIDIA L40S)
 
-3.2 to 3.7 times OpenMM 8.6.1 single precision on DHFR, TYK2 and BACE (24,000 to 70,000 atoms); step-0 force error
-2.1e-4 to 3.0e-4; README.md has the table. On ApoA1 (92,224 atoms, 108.9 A box, `--systems apoa1`): 2.5 times OpenMM,
-force error 2.5e-4. Known differences from a clean run of the tests:
+3.8 to 4.4 times OpenMM in single precision on DHFR, TYK2 and BACE (24,000 to 70,000 atoms); step-0 force error
+2.9e-4 to 3.7e-4. On ApoA1 (92,224 atoms, 108.9 A box, `--systems apoa1`): 3.7 times OpenMM, force error 3.4e-4.
+README.md has the table and paper/paper.pdf the measurements. Known differences from a clean run of the tests:
 
 - ApoA1's NVE drift at 4 fs is +0.018 kcal/mol/atom/ns, nine tenths of the limit (the proteins: +0.006 to +0.010). It
   is the same with the prolate mesh, B-spline PME and three two-mesh radii, so it is not the long-range method; at
   2 fs it is +0.0003.
   The cause is not known (ApoA1 is the only system with lipids).
-- The default LJ switching function is CHARMM's, not OpenMM's: step-0 energies differ from OpenMM by about 6e-5
-  (relative), inside the limit. `ACEMD_OPENMM_SWITCH=1` gives OpenMM's and costs 1-4 % in speed.
+- The force errors are at 0.6 to 0.8 of their limits (step 0: 61-77 %; applied force: 61-80 %). Before #77 they
+  were at 0.4 to 0.6: part of its gain is accuracy margin spent.
+- The LJ switching function is not OpenMM's: the test systems use the compact C2 switch (below), other Systems
+  CHARMM's. Step-0 energies differ from OpenMM by 1e-5 to 3.4e-4 (relative), inside the limit.
+  `ACEMD_OPENMM_SWITCH=1` gives OpenMM's and turns off the paths added by #77 (mesh refinement, compact switch,
+  third travel class); before them it cost 1-4 % in speed.
 
 ## What has been measured already
 
@@ -30,7 +34,9 @@ Each of these cost GPU hours. Repeat one only with a new idea of why the outcome
   `ACEMD_BCC_MINRATIO`), the prolate mesh at 6-9 A with the grid refined in proportion (`ACEMD_ELECTRO_CUTOFF`,
   `ACEMD_ESP_GRIDSPACING`). Everything with a force error below 3e-4 is within 10 % in speed. Best: prolate 6.5 A on
   64^3 (1,901 ns/day), then two meshes at 7.62 A (1,863, now the fallback, ratio 0.070), then the old 8.66 A (1,795).
-  ApoA1's lower speed relative to OpenMM (2.5 times, against 3.2 to 3.7 on the proteins) is therefore not in the mesh.
+  This scan was made before #77, with 32^3 points per mesh: ApoA1 was then at 2.5 times OpenMM, against 3.2 to 3.7
+  on the proteins. With the finer meshes of #77 ([BCC refinement](BCC_REFINEMENT.md)) it runs on 48^3 with a 5.72 A
+  cutoff, at 3.7 times.
 - **Multiple time stepping.** Outer Lennard-Jones forces every third step: +2 to +5 %, twice the energy drift.
   Direct-space Coulomb and LJ shells every third step: passes the checks, slower once combined with the current pair
   lists. Cycles of 4 or 6, and mesh forces every second step: fail energy conservation.
@@ -45,9 +51,10 @@ Where time is known to remain:
 - Systems away from 50,000 atoms: the throughput per atom is highest on TYK2 and lower on DHFR and BACE.
 - Systems with less water. ApoA1 is 70 % water by atoms (the proteins 90 %): 53 % of its atoms carry LJ, against
   40 %, and the engine's Coulomb-only rows for water hydrogens save less. A guess, not measured: the advantage over
-  OpenMM is smaller there and the long-range part does not explain it.
-- Boxes longer than 93 A. The two meshes stay at 32^3 points each, so the Coulomb cutoff grows with the box (7.62 A on
-  ApoA1, 5.94 A on TYK2). Larger two-mesh grids for larger boxes have not been tried.
+  OpenMM is smaller there (3.7 times on ApoA1, against 3.8 to 4.4 on the proteins).
+- Larger boxes. Since #77 the setup also fits 40^3 and 48^3 two-mesh grids and takes one if its model error is no
+  larger and a model of the work predicts a gain of at least 8 % ([BCC refinement](BCC_REFINEMENT.md)): BACE runs on
+  40^3 and ApoA1 on 48^3. Grids beyond 48^3 and spacings outside 1.75-2.9 A have not been tried.
 - Boxes the two-mesh scheme does not cover at all (longer than 113 A, elongated, triclinic, cutoffs above 9 A) use
   the prolate mesh or B-spline PME: STMV, Cellulose, membrane systems. The prolate mesh has had little tuning.
 
@@ -202,5 +209,5 @@ speed, and until a feature has a test, leave its code path as it is:
 - flexible molecules (no constraints) and time steps other than 2 and 4 fs;
 - restart from `restart.chk`, the XTC writer, the deterministic mode, `fastmode`, LJ-PME.
 
-**Open problems.** The cause of ApoA1's energy drift at 4 fs; why ApoA1 gains less over OpenMM than the proteins do; two-mesh grids beyond the current spacing domain;
+**Open problems.** The cause of ApoA1's energy drift at 4 fs; two-mesh grids beyond the current spacing domain;
 the prolate mesh for boxes the two meshes do not cover; the thermostatted step.

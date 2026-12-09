@@ -1,10 +1,11 @@
 # ACEMD engine
 
 A molecular dynamics engine for NVIDIA GPUs, written by AI coding agents and open under the MIT license. It is the
-engine of ACEMD 5.
+engine of ACEMD 5, Acellera's commercial package. How it was written and tested is in the paper,
+[paper/paper.pdf](paper/paper.pdf).
 
-On solvated proteins of 24,000 to 70,000 atoms it runs 3.2 to 3.7 times faster than OpenMM 8.6 in single precision
-on the same GPU, with a force error about half that of OpenMM's default PME. The numbers are in the table below,
+On solvated proteins of 24,000 to 70,000 atoms it runs 3.8 to 4.4 times faster than OpenMM in single precision on
+the same GPU, with a force error 0.6 to 0.8 of that of OpenMM's default PME. The numbers are in the table below,
 and you can measure all of them on your own GPU with one command.
 
 **This code is made by agents, to be used and integrated by agents.** There is no manual: the documentation is in
@@ -15,9 +16,10 @@ that the contributing agents cannot see.
 
 ## The ACEMD Engine Challenge
 
-One agent rewrote the 2009 ACEMD code for current GPUs. A swarm of agents then made it faster, free to change any
+One agent rewrote the 2009 ACEMD code for current GPUs. Swarms of agents then made it faster, free to change any
 algorithm, with every version accepted only if a verifier they could not modify found its physics correct. That took
-about 34 hours of agent work. This repository opens the same procedure to everyone:
+about 49 hours of agent work, the last 15 of them on this repository with the checks that are in it. This repository
+opens the same procedure to everyone:
 
 1. Fork it, clone your fork and point your coding agent (Claude Code, Codex or another) at [AGENTS.md](AGENTS.md).
 2. The agent makes the engine faster on your GPU, in your fork, and checks the physics with `tools/check.py`.
@@ -62,19 +64,23 @@ python tools/check.py --baseline ../acemd-engine-reference/build/libacemd5.so
 
 ## Where it stands
 
-Measured with `tools/check.py` from this repository on one NVIDIA L40S (driver 620.70, OpenMM 8.6.1, 27 November 2026).
-Every check passes on every system.
+`main`, whose engine is that of the tag `reference-2`, on one NVIDIA L40S, as reported in the
+[paper](paper/paper.pdf). Speed: NVT at 4 fs in single precision, the two codes timed in turns in one session (OpenMM
+8.4; on TYK2 OpenMM 8.6.1 is the same within 1 %). Force error: against OpenMM in double precision with converged
+PME. NVE drift: mixed precision, over 5 ns at 4 fs and 2 ns at 2 fs. Every check of `tools/check.py` passes on every
+system.
 
 | System | Atoms | Speed-up over OpenMM | ns/day | OpenMM ns/day | Force error, step 0 | OpenMM default PME | NVE drift, 4 fs / 2 fs (kcal/mol/atom/ns) |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| DHFR | 23,558 | 3.7 | 7,167 | 1,958 | 3.0e-04 | 5.1e-04 | +0.0098 / -0.0002 |
-| DHFR, rectangular box | 31,310 | 3.5 | 6,177 | 1,742 | 2.1e-04 | 5.1e-04 | +0.0068 / +0.0004 |
-| TYK2 | 48,940 | 3.7 | 4,836 | 1,310 | 2.8e-04 | 4.9e-04 | +0.0096 / -0.0005 |
-| BACE | 69,983 | 3.2 | 3,303 | 1,045 | 2.4e-04 | 4.7e-04 | +0.0061 / -0.0005 |
-| ApoA1 | 92,224 | 2.5 | 1,922 | 769 | 2.5e-04 | 4.5e-04 | +0.0176 / +0.0003 |
+| DHFR | 23,558 | 4.37 | 8,655 | 1,980 | 3.7e-04 | 5.1e-04 | +0.0095 / -0.0002 |
+| DHFR, rectangular box | 31,310 | 4.17 | 7,126 | 1,710 | 3.1e-04 | 5.1e-04 | +0.0064 / +0.0004 |
+| TYK2 | 48,940 | 4.19 | 5,496 | 1,311 | 3.5e-04 | 4.9e-04 | +0.0094 / -0.0005 |
+| BACE | 69,983 | 3.77 | 3,865 | 1,024 | 2.9e-04 | 4.7e-04 | +0.0063 / -0.0005 |
+| ApoA1 | 92,224 | 3.66 | 2,740 | 748 | 3.4e-04 | 4.5e-04 | +0.0177 / +0.0003 |
 
-Known weak points: ApoA1's energy drift at 4 fs is close to the limit and its cause is not known, and the advantage
-over OpenMM is smaller on ApoA1 than on the proteins. docs/ENGINE.md has the details.
+Known weak points: ApoA1's energy drift at 4 fs is close to the limit and its cause is not known, and the force
+errors are at 0.6 to 0.8 of their limits, closer than before the last merge (0.4 to 0.6). The paper and
+docs/ENGINE.md have the details.
 
 ## Using the engine
 
@@ -98,11 +104,11 @@ positions, velocities, box, tilt, step = engine.state()
 engine.close()
 ```
 
-It supports AMBER and CHARMM force-field terms (Urey-Bradley, CMAP, impropers, NBFIX), PME on rectangular and
-triclinic boxes, generalized Born implicit solvent (HCT, OBC1, OBC2), constraints with M-SHAKE, the LangevinMiddle
-thermostat, Monte Carlo barostats, two- and three-particle virtual sites, and mixed or single precision. Only part
-of this is covered by the checks here: AMBER force fields with three-site water in rectangular boxes. docs/ENGINE.md
-("Open work") lists what has no test yet.
+What is supported is what the checks here cover: AMBER force fields with three-site water in rectangular boxes, PME,
+constraints with M-SHAKE, the LangevinMiddle thermostat (NVT) and NVE, in mixed or single precision. The code
+implements more, with no test here: CHARMM terms (Urey-Bradley, CMAP, impropers, NBFIX), triclinic boxes, generalized
+Born implicit solvent (HCT, OBC1, OBC2), Monte Carlo barostats, and two- and three-particle virtual sites. CHARMM
+force fields are not supported, and NPT is not optimized yet. docs/ENGINE.md ("Open work") lists what has no test.
 
 ## Layout
 
@@ -113,8 +119,14 @@ of this is covered by the checks here: AMBER force fields with three-site water 
 | `tools/check.py` | the checks and the speed measurement |
 | `tests/` | the step-0 force test (it also builds the test Systems) and two unit tests of the mesh design |
 | `inputs/` | the five test systems and their sources |
+| `paper/paper.pdf` | the paper: how the engine was written and tested, with its Supporting Information |
 | `AGENTS.md` | the rules for contributing with a coding agent |
 | `docs/ENGINE.md` | where the engine stands, what has been measured, how it fits together, pitfalls, open work |
+
+## Paper
+
+G. De Fabritiis and S. Doerr, "AI agents write the fastest GPU molecular dynamics engine" (2026):
+[paper/paper.pdf](paper/paper.pdf). It reports the engine at the tag `reference-2`.
 
 ## License
 
