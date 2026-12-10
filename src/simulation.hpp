@@ -102,14 +102,14 @@ class Simulation {
   std::unique_ptr<Pme> pme_;
   std::unique_ptr<DispPme> disp_;      // LJ-PME reciprocal dispersion (ljpme on)
   cudaStream_t dispStream_ = nullptr;
-  cudaEvent_t dispFork_ = nullptr, dispJoin_ = nullptr;
+  cudaEvent_t dispFork_ = nullptr, dispCellsReady_ = nullptr, dispJoin_ = nullptr;
   bool dispLaunched_ = false;
   double dispersionCoefficient_ = 0;  // long-range dispersion correction: energy = coefficient / volume
   bool smallBox_ = false;       // all-pairs direct space + B-spline Coulomb PME (in disp_)
   bool bmeshOpenmm_ = false;    // Coulomb mesh as OpenMM (small boxes, or pmemode openmm)
   double systemPmeTolerance_ = 5e-4, systemPmeAlpha_ = 0;  // OpenMM's PME settings (or those of an OpenMM system)
   std::array<int, 3> systemPmeGrid_{0, 0, 0};  // this step's dispersion mesh was started right after the drift
-  void launch_dispersion(bool withEnergy);
+  void launch_dispersion(bool withEnergy, bool deferGather = false);
   EspSplit esp_;  // ESP split parameters (used when cfg_.esp)
   std::unique_ptr<Constraints> constraints_;
   std::unique_ptr<Integrator> integrator_;
