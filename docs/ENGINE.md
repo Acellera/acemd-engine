@@ -181,6 +181,9 @@ also keep the original evaluation. Set `ACEMD_NO_C2_V_EVAL=1` to disable it for 
   missing H-H constraint (the prmtops of `inputs` are such files).
 - Force accuracy: `tests/test_force_accuracy.py` requires a step-0 relative RMS force error <= 1e-3 against
   converged PME (constraint directions removed) for the default settings; run it after any mesh/cutoff change.
+- `tests/test_minimizer_and_io.py` checks CG minimization on DHFR and TYK2. It also checks deterministic
+  mixed precision continuation and XTC coordinates, frame times, and box vectors on small orthorhombic and
+  triclinic water boxes. The flexible TIP3P and DHFR cases use 1 fs, and a constrained DHFR case uses 0.5 fs.
 
 ## Open work
 
@@ -199,15 +202,14 @@ adds such a test (a measurement against OpenMM with a limit, as in `tools/check.
 speed, and until a feature has a test, leave its code path as it is:
 
 - CHARMM terms: Urey-Bradley, CMAP, harmonic impropers, NBFIX (tabulated LJ);
-- triclinic boxes, small boxes and non-periodic systems (the all-pairs kernel, B-spline PME);
+- non-periodic systems and triclinic or small periodic configurations beyond the tested water boxes;
 - boxes outside the two-mesh scheme (longer than 113 A, elongated), cutoffs other than 9 A;
 - the Monte Carlo barostats (isotropic, anisotropic, membrane);
 - implicit solvent (HCT, OBC1, OBC2);
 - virtual sites (four-site water);
-- minimization;
 - positional restraints and the repulsion force (`restraints.cu`; the binding here does not pass them);
-- flexible molecules (no constraints) and time steps other than 2 and 4 fs;
-- restart from `restart.chk`, the XTC writer, the deterministic mode, `fastmode`, LJ-PME.
+- flexible models and time steps beyond the tested cases;
+- deterministic continuation with cell lists, `fastmode`, LJ-PME.
 
 **Open problems.** The cause of ApoA1's energy drift at 4 fs; two-mesh grids beyond the current spacing domain;
 the prolate mesh for boxes the two meshes do not cover; the thermostatted step.

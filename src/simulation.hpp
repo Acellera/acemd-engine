@@ -55,7 +55,7 @@ class Simulation {
   Energies download_energies();
   void wrap_coordinates();
   void minimize(long steps);
-  double minimizer_energy();
+  double minimizer_energy(bool forceRebuild = false);
   int line_search(double dis, double tol, long maxEval, double* a, double* u);
   void report_minimizer(long step, const Energies& e);
   // ACEMD 4 outputs: output.csv + console table, trajectories, restart.chk

@@ -1457,11 +1457,13 @@ void Simulation::report_acemd4(long step, const Energies& e, double ke) {
   }
 }
 
-// Potential energy at the current positions, with forces (full rehash). As ACEMD 4's minimiser, constraints are
+// Potential energy at the current positions, with forces. As ACEMD 4's minimiser, constraints are
 // ignored (all bonded terms are on while minimising).
-double Simulation::minimizer_energy() {
+double Simulation::minimizer_energy(bool forceRebuild) {
   update_vsites(stream_);
-  nonbonded_->update(pos_.data(), true, stream_);
+  // Each probe checks its position against the current list reference, including when a search reverses direction.
+  // Without a drift velocity, a rebuild anchors the list at the probe itself.
+  nonbonded_->update(pos_.data(), forceRebuild || cfg_.deterministic, stream_);
   compute_forces(true);
   return download_energies().potential();
 }
@@ -1564,7 +1566,7 @@ void Simulation::minimize(long steps) {
     reduce_.download(r, stream_);
     return r[0];
   };
-  double u = minimizer_energy();
+  double u = minimizer_energy(true);
   log_printf("#    CG:initial potential energy %.4f kcal/mol\n", u);
   std::FILE* csv = nullptr;
   auto maxForce = [&]() {
@@ -1596,6 +1598,7 @@ void Simulation::minimize(long steps) {
   }
   if (csv) std::fclose(csv);
   CUDA_CHECK_LAUNCH();
+  nonbonded_->check(stream_);
   check_constraints();
 }
 
