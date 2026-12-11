@@ -1812,7 +1812,10 @@ void Simulation::run() {
   cudaGraphExec_t graph1 = nullptr, graphBatch = nullptr;  // one step; `batch` steps
   const bool useGraphs = std::getenv("ACEMD_NO_GRAPHS") == nullptr;
   const char* batchOpt = std::getenv("ACEMD_GRAPH_BATCH");
-  const int batch = batchOpt ? std::atoi(batchOpt) : (esp_.bcc ? 16 : 1);
+  const bool alignedBarostatBatch = !batchOpt && cfg_.barostat && esp_.bcc &&
+                                    !forceExt_.size() && !top_.charmm && !cfg_.deterministic;
+  // Two batches cover the 24 ordinary steps between barostat attempts.
+  const int batch = batchOpt ? std::atoi(batchOpt) : alignedBarostatBatch ? (kBarostatFreq - 1) / 2 : esp_.bcc ? 16 : 1;
   if (batch < 1 || batch > 32) fail("ACEMD_GRAPH_BATCH must be 1..32");
   const long period = cfg_.trajectoryperiod;  // energies, trajectories and restart.chk
   const auto available = [&](long step) {
@@ -1853,9 +1856,24 @@ void Simulation::run() {
       char& stale=grouped?graphBatchStale:graph1Stale;
       if (!g || stale) {
         cudaGraph_t graph;
+        const bool repeatStep = grouped && alignedBarostatBatch;
         CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal));
-        for (int k=0;k<nSteps;++k) stepBody(step+k, false, false, false);
+        const int stepsToCapture = repeatStep ? 1 : nSteps;
+        for (int k=0;k<stepsToCapture;++k) stepBody(step+k, false, false, false);
         CUDA_CHECK(cudaStreamEndCapture(stream_, &graph));
+        if (repeatStep) {
+          // Ordinary steps use the device step counter. Capture one step's box and buffer parameters,
+          // then chain copies of that step instead of capturing every launch after each box change.
+          cudaGraph_t single = graph;
+          CUDA_CHECK(cudaGraphCreate(&graph, 0));
+          cudaGraphNode_t previous = nullptr;
+          for (int k = 0; k < nSteps; ++k) {
+            cudaGraphNode_t child;
+            CUDA_CHECK(cudaGraphAddChildGraphNode(&child, graph, previous ? &previous : nullptr, previous ? 1 : 0, single));
+            previous = child;
+          }
+          CUDA_CHECK(cudaGraphDestroy(single));
+        }
         if (g) {
           cudaGraphExecUpdateResultInfo info;
           if (cudaGraphExecUpdate(g, graph, &info) != cudaSuccess) {
