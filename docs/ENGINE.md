@@ -66,6 +66,7 @@ cmake --build build --parallel 8                      # incremental rebuild
 python tools/check.py --quick                         # every check on TYK2, about 2 minutes
 python tools/check.py --systems apoa1,dhfr_ortho      # any of dhfr, dhfr_ortho, tyk2, bace, apoa1
 python tests/test_force_accuracy.py                   # step-0 force error only, all five systems
+python tests/test_energy_consistency.py               # step-0 energy against the forces, defaults and fastmode
 c++ -std=c++17 -O3 -Isrc tests/test_bcc_ortho.cpp src/{prolate,bcc_ortho,log}.cpp -o /tmp/t && /tmp/t   # mesh design, no GPU
 ```
 
