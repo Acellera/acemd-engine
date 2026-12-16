@@ -1008,9 +1008,9 @@ struct KernelParams {
   float espA[kEspA], espDA[kEspDA];
   int sharedRamp;
   float nearSquare[4], nearSquareConst;
-  double ljRamp[2][3], ljRampCut[2], ljRampShift[2];
+  float ljRamp[2][3], ljRampCut[2], ljRampShift[2];
   float c2A, c2InvWidth, c2C0, c2C1;
-  double c2B,c2Id,c2Poly[2][9],c2Shift[2];
+  float c2B,c2Id,c2Poly[2][9],c2Shift[2];
   // LJ-PME: C6_ij = c_i c_j (geometric), direct-space correction C6 (1 - g(beta r)) / r^6
   int ljpme;
   float ljpmeBeta2;
@@ -1043,10 +1043,11 @@ __device__ __forceinline__ float cheb(const float* c, float x) {
 // One pair: LJ (CHARMM switch) + erfc Coulomb, with the LJ table pre-scaled to (12A, 6B):
 //   unswitched (dE/dr)/r = r^-2 L,  L = r^-6 (6B - 12A r^-6);  E_LJ = r^-6 (A r^-6 - B)
 //   switched: S r^-2 L + (dS/dr)/r E_LJ, energy S E_LJ
-// Horner in 1/r^2, then the lowest power. Double precision avoids
-// cancellation at the outer endpoint. Only energy observers use this.
-__device__ __forceinline__ double ramp_primitive(const double* t,double y,double yn) {
-  return yn*fma(fma(t[0],y,t[1]),y,t[2]);
+// Horner in 1/r^2, then the lowest power. Only energy observers use this. Float: near the cutoff the primitive and
+// its constant cancel, an absolute error of order the pair's (tiny) energy there, far below the limits; double ran on
+// the FP64 pipe (1/64 of the FP32 rate on consumer GPUs) and made every energy evaluation of a switched System slow.
+__device__ __forceinline__ float ramp_primitive(const float* t,float y,float yn) {
+  return yn*fmaf(fmaf(t[0],y,t[1]),y,t[2]);
 }
 
 template <bool Square>
@@ -1118,25 +1119,27 @@ __device__ __forceinline__ void interact(JEntry& j, unsigned int urBit, float3 p
           dwLJ=(ir2*ir6)*phi*fmaf(-ab.x,ir6,ab.y);
         }
         if constexpr (E) {
-          const double y=1.0/double(r2), y3=y*y*y, v=(y-cK.c2B)*cK.c2Id;
+          // Float, as ramp_primitive: near the cutoff the primitive is v^3 t(v), so the cancellation in v costs an
+          // absolute error of order the pair's (tiny) energy there
+          const float y=1.f/r2, y3=y*y*y, v=(y-cK.c2B)*cK.c2Id;
           auto primitive=[&](int k, int n) {
-            double t=cK.c2Poly[k][n-1];
-            for (int i=n-2;i>=0;--i) t=fma(v,t,cK.c2Poly[k][i]);
+            float t=cK.c2Poly[k][n-1];
+            for (int i=n-2;i>=0;--i) t=fmaf(v,t,cK.c2Poly[k][i]);
             return r2<=cK.sw2 ? (k==0?y3*y3:y3)+cK.c2Shift[k] : (v*v*v)*t;
           };
-          eLJ=float((double(ab.x)/12)*primitive(0,9)-(double(ab.y)/6)*primitive(1,6));
+          eLJ=(ab.x/12.f)*primitive(0,9)-(ab.y/6.f)*primitive(1,6);
         }
       } else {
         const float u=fmaxf(r2-cK.sw2,0.f)*cK.invd;
         const float phi=(1.f-u)*fmaf(u,cK.ljSwA,1.f);
         dwLJ=(ir2*ir6)*phi*fmaf(-ab.x,ir6,ab.y);
         if constexpr (E) {
-          const double y=1.0/double(r2), y2=y*y, y3=y2*y;
-          const double A=r2<=cK.sw2 ? y3*y3+cK.ljRampShift[0] :
+          const float y=1.f/r2, y3=y*y*y;
+          const float A=r2<=cK.sw2 ? y3*y3+cK.ljRampShift[0] :
               ramp_primitive(cK.ljRamp[0],y,y3*y)+cK.ljRampCut[0];
-          const double B=r2<=cK.sw2 ? y3+cK.ljRampShift[1] :
+          const float B=r2<=cK.sw2 ? y3+cK.ljRampShift[1] :
               ramp_primitive(cK.ljRamp[1],y,y)+cK.ljRampCut[1];
-          eLJ=float((double(ab.x)/12)*A-(double(ab.y)/6)*B);
+          eLJ=(ab.x/12.f)*A-(ab.y/6.f)*B;
         }
       }
     } else if constexpr (!E && ESP && SWITCH) {
@@ -1618,7 +1621,7 @@ void Nonbonded::set_kernel_params(cudaStream_t stream) {
   if (p_.sharedRamp == 2) {
     const double a=1/sw2,b=1/rc2,d=a-b,c=p_.c2RampC0,e=p_.c2RampC1;
     k.c2A=float(a/d); k.c2InvWidth=float(1/d); k.c2C0=float(c); k.c2C1=float(e);
-    k.c2B=b; k.c2Id=1/d;
+    k.c2B=float(b); k.c2Id=float(1/d);
     c2_eval::Params v{};
     if (has_split_corrections() && !std::getenv("ACEMD_NO_C2_V_EVAL") && c2_eval::make_params(a,b,c,e,v)) {
       c2VEval_ = true;
@@ -1627,16 +1630,16 @@ void Nonbonded::set_kernel_params(cudaStream_t stream) {
     }
     // With v=(r^-2-b)/d, phi=v^2*[3-2v+(1-v)^2(c+e-e*v)].
     const double z[]={3+c+e,-2-2*c-3*e,c+3*e,-e};
-    for(int i=0;i<2;++i) {
+    for(int i=0;i<2;++i) {  // in double, then rounded to the kernels' float
       const int m=i==0?6:3;
-      double binom=1;
+      double binom=1, poly[9]={}, shift=0;
       for(int j=0;j<m;++j) {
         const double t=m*binom*std::pow(b,m-1-j)*std::pow(d,j+1);
-        for(int l=0;l<4;++l) k.c2Poly[i][j+l]+=t*z[l]/(j+l+3);
+        for(int l=0;l<4;++l) poly[j+l]+=t*z[l]/(j+l+3);
         binom*=double(m-1-j)/(j+1);
       }
-      for(double z : k.c2Poly[i]) k.c2Shift[i]+=z;
-      k.c2Shift[i]-=std::pow(a,m);
+      for(int l=0;l<9;++l) shift+=poly[l], k.c2Poly[i][l]=float(poly[l]);
+      k.c2Shift[i]=float(shift-std::pow(a,m));
     }
   } else if (p_.sharedRamp == 1) {
     k.ljSwA = p_.sharedAlpha;
@@ -1644,14 +1647,17 @@ void Nonbonded::set_kernel_params(cudaStream_t stream) {
     // phi=t[0]+t[1]*r^2+t[2]*r^4. If the force basis is
     // -n*r^(-n-1)*phi, the primitive is sum(t[j]*n/(n-2*j)*r^(-n+2*j)).
     const double t[]={1+q*(c1+q*c2), d*(c1+2*q*c2), d*d*c2};
-    for(int z=0;z<2;++z) {
+    for(int z=0;z<2;++z) {  // in double, then rounded to the kernels' float
       const int n=z==0 ? 12 : 6;
+      double cut=0, shift=0;
       for(int j=0;j<3;++j) {
-        k.ljRamp[z][j]=t[j]*n/(n-2*j);
-        k.ljRampCut[z]-=k.ljRamp[z][j]*std::pow(1/rc2,n/2-j);
-        k.ljRampShift[z]+=k.ljRamp[z][j]*std::pow(1/sw2,n/2-j);
+        const double r=t[j]*n/(n-2*j);
+        k.ljRamp[z][j]=float(r);
+        cut-=r*std::pow(1/rc2,n/2-j);
+        shift+=r*std::pow(1/sw2,n/2-j);
       }
-      k.ljRampShift[z]+=k.ljRampCut[z]-std::pow(1/sw2,n/2);
+      k.ljRampCut[z]=float(cut);
+      k.ljRampShift[z]=float(shift+cut-std::pow(1/sw2,n/2));
     }
   }
   k.switching = p_.switching ? 1 : 0;
