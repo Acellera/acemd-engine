@@ -199,6 +199,8 @@ def _interpret_gb(values, terms):
     if "tanh(" in b:
         p = b.index("tanh(") + 5
         poly = b[p:b.index(")", p)]
+        if poly.startswith("psi"):
+            poly = "1*" + poly
         c = [0.0, 0.0, 0.0, 0.0]
         for m in re.finditer(r"([-+]?[0-9.eE]+)\*psi(\^([23]))?", poly):
             c[int(m.group(3)) if m.group(3) else 1] = float(m.group(1))

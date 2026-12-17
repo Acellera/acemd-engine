@@ -1,7 +1,8 @@
-// Generalized Born implicit solvent: see gb.hpp. Three all-pairs passes, one thread per atom (implicit-solvent
-// systems are small): Born radii, energies and dE/dB, then the chain rule through the Born integrals.
+// Generalized Born implicit solvent: see gb.hpp. Three symmetric all-pairs passes compute the Born
+// integrals, direct interactions, and chain forces. The per-atom double kernels preserve deterministic forces.
 #include "gb.hpp"
 
+#include <climits>
 #include <cmath>
 
 #include "log.hpp"
@@ -130,16 +131,281 @@ __global__ void gb_chain_kernel(GbDev g, const float4* __restrict__ pos, const d
   force[2 * g.n + i] += (float)(fz * kForceNmToA);
 }
 
+constexpr int kTile = 32;
+constexpr unsigned kWarpMask = 0xffffffffu;
+
+// Keep the integral and radius derivative reductions in double. The pair math is float.
+using GbAccum = double;
+
+struct Tile {
+  int i, j, jBase, lane;
+};
+
+__device__ __forceinline__ long long triangle(int row) { return (long long)row * (row + 1) / 2; }
+
+__device__ __forceinline__ Tile warp_tile(long long count) {
+  const int lane = threadIdx.x & (kTile - 1);
+  const long long warp = (long long)blockIdx.x * (blockDim.x / kTile) + threadIdx.x / kTile;
+  if (warp >= count) return {-1, -1, 0, lane};
+  int row = (int)(sqrtf(2.f * (float)warp + 0.25f) - 0.5f);
+  // Correct floating point rounding at triangular boundaries.
+  while (triangle(row) > warp) --row;
+  while (triangle(row + 1) <= warp) ++row;
+  return {(int)(warp - triangle(row)) * kTile + lane, row * kTile + lane, row * kTile, lane};
+}
+
+__device__ __forceinline__ float2 rotate(float2 a, int src) {
+  return make_float2(__shfl_sync(kWarpMask, a.x, src), __shfl_sync(kWarpMask, a.y, src));
+}
+
+__device__ __forceinline__ float3 rotate(float3 a, int src) {
+  return make_float3(__shfl_sync(kWarpMask, a.x, src), __shfl_sync(kWarpMask, a.y, src),
+                     __shfl_sync(kWarpMask, a.z, src));
+}
+
+__device__ __forceinline__ float4 rotate(float4 a, int src) {
+  return make_float4(__shfl_sync(kWarpMask, a.x, src), __shfl_sync(kWarpMask, a.y, src),
+                     __shfl_sync(kWarpMask, a.z, src), __shfl_sync(kWarpMask, a.w, src));
+}
+
+__device__ __forceinline__ float3 separation_nm(float4 a, float4 b) {
+  return make_float3(0.1f * (a.x - b.x), 0.1f * (a.y - b.y), 0.1f * (a.z - b.z));
+}
+
+template <bool HasCutoff>
+__device__ __forceinline__ bool in_gb_range(float r2, float4 a, float4 b, double cutoff2) {
+  if constexpr (!HasCutoff) return true;
+  const float c2 = (float)cutoff2;
+  if (fabsf(r2 - c2) > 8.f * 0x1p-23f * c2) return r2 < c2;
+  // Use the original double comparison if rounding can change membership at the cutoff.
+  const double3 x = nm_pos(a), y = nm_pos(b);
+  const double dx = x.x - y.x, dy = x.y - y.y, dz = x.z - y.z;
+  return dx * dx + dy * dy + dz * dz < cutoff2;
+}
+
+// For disjoint spheres, use I = [x/(1-x^2) - atanh(x)]/(2r), x = sr/r.
+// This factors the cancellation in the original differences of inverse powers.
+template <bool Derivative>
+__device__ __forceinline__ float born_pair(float r, float ir, float ori, float sr) {
+  if (r > sr + ori) {
+    const float x = sr * ir;
+    const float t = x / ((r - sr) * ir * (1.f + x));
+    const float y = t + 0.5f * log1pf(-2.f * x / (1.f + x));
+    if constexpr (Derivative) return -0.5f * ir * ir * (y + 2.f * x * t * t);
+    return 0.5f * ir * y;
+  }
+  if (r + sr < ori) return 0.f;
+  const float U = r + sr, D = fabsf(r - sr);
+  const bool fromD = D > ori;
+  const float L = fromD ? D : ori;
+  const float iL = 1.f / L, iU = 1.f / U;
+  const float delta = fromD ? 2.f * fminf(r, sr) : U - ori;
+  const float diff = delta * iU * iL;
+  const float lnLU = delta < 0.5f * U ? log1pf(-delta * iU) : logf(L * iU);
+  const float s2r = sr * sr * ir, t = -diff * (iU + iL);
+  if constexpr (!Derivative) return 0.5f * (diff + 0.25f * (r - s2r) * t + 0.5f * lnLU * ir);
+  const float dL = fromD ? (r > sr ? 1.f : -1.f) : 0.f;
+  const float da = iU * iU - dL * iL * iL;
+  const float db = 0.25f * (1.f + s2r * ir) * t + 0.5f * (r - s2r) * (dL * iL * iL * iL - iU * iU * iU);
+  const float dc = 0.5f * ir * (dL * iL - iU - lnLU * ir);
+  return 0.5f * (da + db + dc);
+}
+
+__global__ void gb_prepare_kernel(int n, const float4* __restrict__ pos, const float* __restrict__ charge,
+                                  float4* __restrict__ posQ, GbAccum* integral) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  const float4 p = pos[i];
+  posQ[i] = make_float4(p.x, p.y, p.z, charge[i]);
+  integral[i] = 0;
+}
+
+template <bool HasCutoff>
+__global__ void born_tile_kernel(GbDev g, long long tiles, const float4* __restrict__ posQ,
+                                 const float2* __restrict__ radii, GbAccum* integral) {
+  const Tile tile = warp_tile(tiles);
+  const int i = tile.i;
+  if (i < 0) return;
+  const float4 pi = i < g.n ? posQ[i] : float4{};
+  const float2 ai = i < g.n ? radii[i] : float2{};
+  float4 pj = tile.j < g.n ? posQ[tile.j] : float4{};
+  float2 aj = tile.j < g.n ? radii[tile.j] : float2{};
+  float ii = 0.f, ij = 0.f;
+  const int src = (tile.lane + 1) & (kTile - 1);
+  for (int step = 0; step < kTile; ++step) {
+    const int j = tile.jBase + ((tile.lane + step) & (kTile - 1));
+    if (i < g.n && j < g.n && i < j) {
+      const float3 d = separation_nm(pi, pj);
+      const float r2 = dot(d, d);
+      // Coincident centers have a zero limiting Born integral.
+      if (r2 > 0.f && in_gb_range<HasCutoff>(r2, pi, pj, g.rc2)) {
+        const float ir = rsqrtf(r2), r = r2 * ir;
+        ii += born_pair<false>(r, ir, ai.x, aj.y);
+        ij += born_pair<false>(r, ir, aj.x, ai.y);
+      }
+    }
+    pj = rotate(pj, src);
+    aj = rotate(aj, src);
+    ij = __shfl_sync(kWarpMask, ij, src);
+  }
+  if (i < g.n) atomicAdd(integral + i, (GbAccum)ii);
+  if (tile.j < g.n) atomicAdd(integral + tile.j, (GbAccum)ij);
+}
+
+template <bool WithEnergy>
+__global__ void born_finalize_kernel(GbDev g, const float4* __restrict__ posQ, const float2* __restrict__ radii,
+                                     float* B, float* dBdI, GbAccum* dEdB, double* energy) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= g.n) return;
+  const double ori = radii[i].x, R = ori + g.offset;
+  const double I = dEdB[i], qi = posQ[i].w;
+  double b, dbdi;
+  if (g.model == 1) {
+    b = 1.0 / (1.0 / ori - I);
+    dbdi = b * b;
+  } else {
+    const double psi = I * ori;
+    const double th = tanh(g.alpha * psi - g.beta * psi * psi + g.gamma * psi * psi * psi);
+    b = 1.0 / (1.0 / ori - th / R);
+    dbdi = b * b * (1.0 - th * th) * (g.alpha - 2.0 * g.beta * psi + 3.0 * g.gamma * psi * psi) * ori / R;
+  }
+  B[i] = (float)b;
+  dBdI[i] = (float)dbdi;
+  const double self = -0.5 * g.k * qi * qi / b;
+  double dedb = -self / b, e = self;
+  if (g.sa > 0) {
+    const double rb = R / b, rb3 = rb * rb * rb;
+    const double esa = g.sa * (R + g.probe) * (R + g.probe) * rb3 * rb3;
+    e += esa;
+    dedb -= 6.0 * esa / b;
+  }
+  dEdB[i] = (GbAccum)dedb;
+  if constexpr (WithEnergy) atomicAdd(energy, e * kKjToKcal);
+}
+
+__device__ __forceinline__ void add_gb_force(float* force, int i, int n, float3 f) {
+  atomicAdd(force + i, (float)kForceNmToA * f.x);
+  atomicAdd(force + n + i, (float)kForceNmToA * f.y);
+  atomicAdd(force + 2 * n + i, (float)kForceNmToA * f.z);
+}
+
+template <bool HasCutoff, bool WithEnergy>
+__global__ void gb_energy_tile_kernel(GbDev g, long long tiles, const float4* __restrict__ posQ,
+                                      const float* __restrict__ B, GbAccum* dEdB, float* force, double* energy) {
+  const Tile tile = warp_tile(tiles);
+  const int i = tile.i;
+  if (i < 0) return;
+  const float4 pi = i < g.n ? posQ[i] : float4{};
+  const float Bi = i < g.n ? B[i] : 0.f;
+  float4 pj = tile.j < g.n ? posQ[tile.j] : float4{};
+  float Bj = tile.j < g.n ? B[tile.j] : 0.f;
+  float3 fi{}, fj{};
+  float di = 0.f, dj = 0.f;
+  double e = 0.0;
+  const int src = (tile.lane + 1) & (kTile - 1);
+  for (int step = 0; step < kTile; ++step) {
+    const int j = tile.jBase + ((tile.lane + step) & (kTile - 1));
+    if (i < g.n && j < g.n && i < j) {
+      const float3 d = separation_nm(pi, pj);
+      const float r2 = dot(d, d);
+      if (in_gb_range<HasCutoff>(r2, pi, pj, g.rc2)) {
+        const float BB = Bi * Bj, x = r2 / (4.f * BB), ex = expf(-x);
+        const float invF = rsqrtf(r2 + BB * ex), kqq = (float)g.k * pi.w * pj.w;
+        const float prefactor = kqq * invF * invF * invF;
+        const float db = 0.5f * prefactor * ex * (1.f + x);
+        di += db * Bj;
+        dj += db * Bi;
+        const float w = -prefactor * (1.f - 0.25f * ex);
+        fi.x += w * d.x; fi.y += w * d.y; fi.z += w * d.z;
+        fj.x -= w * d.x; fj.y -= w * d.y; fj.z -= w * d.z;
+        if constexpr (WithEnergy) e += (double)(-kqq * (invF - (float)g.invRc));
+      }
+    }
+    pj = rotate(pj, src);
+    Bj = __shfl_sync(kWarpMask, Bj, src);
+    fj = rotate(fj, src);
+    dj = __shfl_sync(kWarpMask, dj, src);
+  }
+  if (i < g.n) {
+    atomicAdd(dEdB + i, (GbAccum)di);
+    add_gb_force(force, i, g.n, fi);
+  }
+  if (tile.j < g.n) {
+    atomicAdd(dEdB + tile.j, (GbAccum)dj);
+    add_gb_force(force, tile.j, g.n, fj);
+  }
+  if constexpr (WithEnergy) {
+    for (int m = kTile / 2; m > 0; m /= 2) e += __shfl_xor_sync(kWarpMask, e, m);
+    if (tile.lane == 0) atomicAdd(energy, e * kKjToKcal);
+  }
+}
+
+__global__ void gb_chain_prep_kernel(int n, const GbAccum* __restrict__ dEdB, const float* __restrict__ dBdI,
+                                     float* dEdI) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) dEdI[i] = (float)(dEdB[i] * dBdI[i]);
+}
+
+template <bool HasCutoff>
+__global__ void gb_chain_tile_kernel(GbDev g, long long tiles, const float4* __restrict__ posQ,
+                                     const float2* __restrict__ radii, const float* __restrict__ dEdI, float* force) {
+  const Tile tile = warp_tile(tiles);
+  const int i = tile.i;
+  if (i < 0) return;
+  const float4 pi = i < g.n ? posQ[i] : float4{};
+  const float2 ai = i < g.n ? radii[i] : float2{};
+  const float wi = i < g.n ? dEdI[i] : 0.f;
+  float4 pj = tile.j < g.n ? posQ[tile.j] : float4{};
+  float2 aj = tile.j < g.n ? radii[tile.j] : float2{};
+  float wj = tile.j < g.n ? dEdI[tile.j] : 0.f;
+  float3 fi{}, fj{};
+  const int src = (tile.lane + 1) & (kTile - 1);
+  for (int step = 0; step < kTile; ++step) {
+    const int j = tile.jBase + ((tile.lane + step) & (kTile - 1));
+    if (i < g.n && j < g.n && i < j) {
+      const float3 d = separation_nm(pi, pj);
+      const float r2 = dot(d, d);
+      if (r2 > 0.f && in_gb_range<HasCutoff>(r2, pi, pj, g.rc2)) {
+        const float ir = rsqrtf(r2), r = r2 * ir;
+        const float di = born_pair<true>(r, ir, ai.x, aj.y);
+        const float dj = born_pair<true>(r, ir, aj.x, ai.y);
+        const float w = -ir * (wi * di + wj * dj);
+        fi.x += w * d.x; fi.y += w * d.y; fi.z += w * d.z;
+        fj.x -= w * d.x; fj.y -= w * d.y; fj.z -= w * d.z;
+      }
+    }
+    pj = rotate(pj, src);
+    aj = rotate(aj, src);
+    wj = __shfl_sync(kWarpMask, wj, src);
+    fj = rotate(fj, src);
+  }
+  if (i < g.n) add_gb_force(force, i, g.n, fi);
+  if (tile.j < g.n) add_gb_force(force, tile.j, g.n, fj);
+}
+
 }  // namespace
 
-GbForce::GbForce(const GbParams& p) : n_((int)p.charge.size()), p_(p) {
+GbForce::GbForce(const GbParams& p, bool deterministic)
+    : n_((int)p.charge.size()), p_(p), deterministic_(deterministic) {
   if (p.model != 1 && p.model != 2) fail("implicit solvent: unsupported GB model");
-  q_.upload(p.charge);
-  or_.upload(p.offsetRadius);
-  sr_.upload(p.scaledRadius);
-  B_.resize(n_);
-  dBdI_.resize(n_);
-  dEdB_.resize(n_);
+  if (deterministic_) {
+    q_.upload(p.charge);
+    or_.upload(p.offsetRadius);
+    sr_.upload(p.scaledRadius);
+    B_.resize(n_);
+    dBdI_.resize(n_);
+    dEdB_.resize(n_);
+  } else {
+    std::vector<float> charge(p.charge.begin(), p.charge.end());
+    std::vector<float2> radii(n_);
+    for (int i = 0; i < n_; ++i) radii[i] = make_float2((float)p.offsetRadius[i], (float)p.scaledRadius[i]);
+    charge_.upload(charge);
+    radii_.upload(radii);
+    posQ_.resize(n_);
+    radius_.resize(n_);
+    derivative_.resize(n_);
+    integral_.resize(n_);
+  }
   log_printf("# Implicit solvent: GB %s, solute/solvent dielectric %.3g/%.3g, cutoff %s, %d atoms\n",
               p.model == 1 ? "HCT" : "OBC", p.soluteDielectric, p.solventDielectric,
               p.cutoff > 0 ? (std::to_string(p.cutoff * 10) + " A").c_str() : "none", n_);
@@ -150,10 +416,32 @@ void GbForce::compute(const float4* pos, float* force, double* energy, bool with
           138.935485 * (1.0 / p_.soluteDielectric - 1.0 / p_.solventDielectric), p_.saEnergy, p_.probe, p_.offset,
           p_.cutoff > 0 ? p_.cutoff * p_.cutoff : 0.0, p_.cutoff > 0 ? 1.0 / p_.cutoff : 0.0};
   const int b = blocks_for(n_, kThreads);
-  born_kernel<<<b, kThreads, 0, s>>>(g, pos, or_.data(), sr_.data(), B_.data(), dBdI_.data());
-  gb_energy_kernel<<<b, kThreads, 0, s>>>(g, pos, q_.data(), or_.data(), B_.data(), dEdB_.data(), force, energy,
-                                          withEnergy);
-  gb_chain_kernel<<<b, kThreads, 0, s>>>(g, pos, or_.data(), sr_.data(), dEdB_.data(), dBdI_.data(), force);
+  if (deterministic_) {
+    born_kernel<<<b, kThreads, 0, s>>>(g, pos, or_.data(), sr_.data(), B_.data(), dBdI_.data());
+    gb_energy_kernel<<<b, kThreads, 0, s>>>(g, pos, q_.data(), or_.data(), B_.data(), dEdB_.data(), force, energy,
+                                            withEnergy);
+    gb_chain_kernel<<<b, kThreads, 0, s>>>(g, pos, or_.data(), sr_.data(), dEdB_.data(), dBdI_.data(), force);
+  } else {
+    const long long tiles = (long long)blocks_for(n_, kTile) * (blocks_for(n_, kTile) + 1) / 2;
+    const int warps = tiles < 128 ? 1 : kThreads / kTile;
+    const long long blocks = (tiles + warps - 1) / warps;
+    if (blocks > INT_MAX) fail("implicit solvent: too many pair tiles");
+    const int threads = warps * kTile;
+    gb_prepare_kernel<<<b, kThreads, 0, s>>>(n_, pos, charge_.data(), posQ_.data(), integral_.data());
+    const auto born = g.rc2 > 0 ? born_tile_kernel<true> : born_tile_kernel<false>;
+    born<<<blocks, threads, 0, s>>>(g, tiles, posQ_.data(), radii_.data(), integral_.data());
+    const auto finalize = withEnergy ? born_finalize_kernel<true> : born_finalize_kernel<false>;
+    finalize<<<b, kThreads, 0, s>>>(g, posQ_.data(), radii_.data(), radius_.data(), derivative_.data(),
+                                    integral_.data(), energy);
+    const auto direct = g.rc2 > 0
+        ? (withEnergy ? gb_energy_tile_kernel<true, true> : gb_energy_tile_kernel<true, false>)
+        : (withEnergy ? gb_energy_tile_kernel<false, true> : gb_energy_tile_kernel<false, false>);
+    direct<<<blocks, threads, 0, s>>>(g, tiles, posQ_.data(), radius_.data(), integral_.data(), force, energy);
+    // Reuse the radius after the direct pass for dE/dI.
+    gb_chain_prep_kernel<<<b, kThreads, 0, s>>>(n_, integral_.data(), derivative_.data(), radius_.data());
+    const auto chain = g.rc2 > 0 ? gb_chain_tile_kernel<true> : gb_chain_tile_kernel<false>;
+    chain<<<blocks, threads, 0, s>>>(g, tiles, posQ_.data(), radii_.data(), radius_.data(), force);
+  }
   CUDA_CHECK_LAUNCH();
 }
 

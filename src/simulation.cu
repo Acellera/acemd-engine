@@ -587,7 +587,7 @@ Simulation::Simulation(const EngineInput& in) : cfg_(in.cfg) {
   energy_.resize(kNumEnergyTerms + nRestraints_ + 2);  // + intermolecular repulsion, implicit solvent
   if (gbParams_) {
     if (cfg_.barostat) fail("implicit solvent with a barostat is not supported");
-    gb_ = std::make_unique<GbForce>(*gbParams_);
+    gb_ = std::make_unique<GbForce>(*gbParams_, cfg_.deterministic);
     if (!forceExt_.size()) { forceExt_.resize(n_); forceExt_.zero(stream_); }
   }
   images_.resize(n_);
